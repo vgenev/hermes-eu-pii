@@ -86,7 +86,16 @@ DEFAULT_PRESET = "bardsai-v1"
 
 
 class ModelVerificationError(RuntimeError):
-    """A pinned model file is missing, truncated, or has the wrong sha256."""
+    """A pinned model file is missing, truncated, or has the wrong sha256.
+
+    ``reason`` is ``"missing"`` (no model dir / file absent) or ``"checksum"``
+    (size or digest mismatch); the gate maps it to
+    ``eu_pii.model_missing.fail_closed`` / ``eu_pii.model_checksum_mismatch.fail_closed``.
+    """
+
+    def __init__(self, message: str, *, reason: str = "missing") -> None:
+        super().__init__(message)
+        self.reason = reason if reason in {"missing", "checksum"} else "missing"
 
 
 class ModelTimeoutError(TimeoutError):

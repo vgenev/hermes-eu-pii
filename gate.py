@@ -183,6 +183,12 @@ class PrivacyGate:
 
         Must never raise: any model/timeout/internal error becomes
         ``Decision(verdict="block", rule_id="eu_pii.<reason>.fail_closed", fail_closed=True)``.
+        Rule-id mapping: ModelVerificationError(reason="missing") ->
+        ``eu_pii.model_missing.fail_closed``; ModelVerificationError(reason="checksum") ->
+        ``eu_pii.model_checksum_mismatch.fail_closed``; ModelTimeoutError ->
+        ``eu_pii.model_timeout.fail_closed``; any other Exception ->
+        ``eu_pii.model_error.fail_closed``. ``Decision.rule_id`` is ``""`` when the
+        verdict is ``"allow"``.
         """
         raise NotImplementedError
 
