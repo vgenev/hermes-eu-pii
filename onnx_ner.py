@@ -391,6 +391,15 @@ def _softmax(logits: Any) -> Any:
     return shifted
 
 
+def _shape_fill_id(tokenizer: Any) -> int:
+    """Pad id, else unk id, for the synthetic max-shape warm-up."""
+    for token in ("<pad>", "<unk>", "[PAD]", "[UNK]"):
+        value = tokenizer.token_to_id(token)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return 1
+
+
 def _decode_spans(text: str, tokens: list[tuple[int, int, Any, Any]], classes: list[str]) -> list[DetectedSpan]:
     """Split on the §3.2 delimiter set, score each word from its content tokens, then merge.
 
@@ -552,6 +561,9 @@ class OnnxNerDetector:
     * ``__init__`` only stores configuration; the ``onnxruntime.InferenceSession`` is built on
       the first :meth:`warm` / :meth:`detect` call behind a ``threading.Lock`` (one session
       per process; ``session.run()`` is thread-safe and lock-free).
+    * :meth:`warm` runs one synthetic ``max_tokens`` forward pass before it publishes the
+      session, so the first full window does not pay shape-compile cost inside
+      :meth:`detect`'s timeout. The logits are discarded and do not affect later results.
     * :meth:`detect` returns Tier-2 :class:`~eu_pii.types.DetectedSpan` items with character
       offsets into the exact ``str`` that was passed in. Confidence thresholds are the gate's
       job, not the detector's.
@@ -589,7 +601,11 @@ class OnnxNerDetector:
         return _revision_tag(_pinned(self.preset))
 
     def warm(self) -> "OnnxNerDetector":
-        """Load (and verify) the ONNX session; returns ``self`` for chaining."""
+        """Load (and verify) the ONNX session and compile the max-token shape.
+
+        The synthetic forward pass runs once per process, inside the load lock.
+        Returns ``self`` for chaining.
+        """
         if self._session is not None:
             return self
         with self._lock:
@@ -627,10 +643,44 @@ class OnnxNerDetector:
             str(_require_file(self.model_dir, onnx_rel)),
             providers=["CPUExecutionProvider"],
         )
+        input_names = tuple(item.name for item in session.get_inputs())
+        # Compile the max-token shape before publishing the session. ``warm()``
+        # treats ``_session is not None`` as "ready", including the check outside
+        # the lock, so a caller must not observe a session whose first 512-token
+        # run is still ahead of it.
+        self._warm_max_shape(session, tokenizer, input_names)
         self._labels = labels
         self._tokenizer = tokenizer
-        self._input_names = tuple(item.name for item in session.get_inputs())
+        self._input_names = input_names
         self._session = session
+
+    def _warm_max_shape(self, session: Any, tokenizer: Any, input_names: tuple[str, ...]) -> None:
+        """One ``[1, max_tokens]`` forward pass so onnxruntime compiles that shape once.
+
+        Measured on this model: the first ``session.run`` of a full 512-token window
+        costs long enough to exceed the default ``timeout_ms`` (1500). Steady-state
+        runs of the same shape do not. Called from :meth:`_load` while the load lock
+        is held. Logits are discarded and do not affect :meth:`detect`.
+        """
+        import numpy as np
+
+        width = int(self.max_tokens)
+        if width < 1:
+            return
+        fill = _shape_fill_id(tokenizer)
+        ids = np.full((1, width), fill, dtype=np.int64)
+        mask = np.ones((1, width), dtype=np.int64)
+        feed: dict[str, Any] = {}
+        for name in input_names:
+            if name == "input_ids":
+                feed[name] = ids
+            elif name == "attention_mask":
+                feed[name] = mask
+            elif name == "token_type_ids":
+                feed[name] = np.zeros((1, width), dtype=np.int64)
+            else:
+                raise RuntimeError(f"unsupported ONNX input {name!r}")
+        session.run(None, feed)
 
     def detect(self, text: str) -> list[DetectedSpan]:
         """Return every Tier-2 entity span detected in ``text`` (may be empty)."""
