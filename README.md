@@ -1,6 +1,8 @@
 # eu-pii
 
 Local EU PII and secret egress gate for [Hermes Agent](https://github.com/NousResearch/hermes-agent) `>=0.22.0`.
+![EU PII gate for Hermes Agent](docs/cover.png)
+
 Tier 1 is pure-Python checksums and patterns (BG EGN, IBAN, Luhn, JWT and vendor secret shapes, email, phone, IP).
 Tier 2 is a pinned INT8 ONNX model (`bardsai/eu-pii-anonimization-multilang`) run with `onnxruntime` and `tokenizers` — no PyTorch and no hosted NER API.
 The gate is fail-closed: a missing model, a bad checksum, a timeout, or an internal error blocks (or routes local, if that is the configured fallback) and still writes a receipt.
