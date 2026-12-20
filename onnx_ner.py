@@ -109,6 +109,9 @@ _WORD_RE = re.compile(r"[^\s,;|\"<>()\[\]{}*^]+")
 _EDGE_PUNCT = frozenset("\u00ab\u00bb\u201e\u201c\u201d\"'().,;:!?[]{}<>*")
 # Merge the next word only when it begins with an I- tag: P(B-) below this.
 _I_TAG_B_MAX = 0.5
+# Right-pad id for a real mini-batch. XLM-RoBERTa's <pad> is 1; the matching
+# attention mask stays 0 so those positions never enter pooling.
+_PAD_TOKEN_ID = 1
 
 
 class ModelVerificationError(RuntimeError):
@@ -575,7 +578,9 @@ class OnnxNerDetector:
       offsets into the exact ``str`` that was passed in. Confidence thresholds are the gate's
       job, not the detector's.
     * Tokenisation: ``tokenizers.Tokenizer`` with truncation / ``max_tokens`` and ``stride``
-      overflow windows; probabilities are pooled across overlapping windows per class.
+      overflow windows, forwarded ``batch_size`` at a time (default 1). Each batch is
+      padded to its longest row and executed with one ``session.run``; probabilities
+      are pooled across overlapping windows per class.
     * Raises :class:`ModelVerificationError` when the model dir is missing or corrupt,
       :class:`ModelTimeoutError` when ``timeout_ms`` is exceeded, and lets unexpected
       runtime errors propagate — the gate maps all of them to a fail-closed decision.
@@ -588,13 +593,16 @@ class OnnxNerDetector:
         timeout_ms: int = 1500,
         max_tokens: int = 512,
         stride: int = 128,
-        batch_size: int = 8,
+        batch_size: int = 1,
         preset: str = DEFAULT_PRESET,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.timeout_ms = timeout_ms
         self.max_tokens = max_tokens
         self.stride = stride
+        # Default 1. On CPU EP a padded [B, 512] run does not beat one run per
+        # window: [2, 512] only ties two [1, 512] runs, and the short tail
+        # window gets padded out to 512. Values above 1 still batch for real.
         self.batch_size = batch_size
         self.preset = preset
         self._lock = threading.Lock()
@@ -699,23 +707,41 @@ class OnnxNerDetector:
         _raise_if_late(deadline, self.timeout_ms)
         encoding = self._tokenizer.encode(text)
         windows = [encoding, *list(encoding.overflowing)]
-        observations: list[tuple[int, int, Any]] = []
+        observations: list[tuple[int, int, Any, Any]] = []
         step = self.batch_size if self.batch_size > 0 else 1
         for batch_start in range(0, len(windows), step):
-            for window in windows[batch_start : batch_start + step]:
-                _raise_if_late(deadline, self.timeout_ms)
-                observations.extend(self._window_tokens(text, window))
-                _raise_if_late(deadline, self.timeout_ms)
+            _raise_if_late(deadline, self.timeout_ms)
+            batch = windows[batch_start : batch_start + step]
+            observations.extend(self._windows_batch(text, batch))
+            _raise_if_late(deadline, self.timeout_ms)
         spans = _spans_from_observations(text, observations, self._labels)
         _raise_if_late(deadline, self.timeout_ms)
         return spans
 
-    def _window_tokens(self, text: str, window: Any) -> list[tuple[int, int, Any]]:
+    def _windows_batch(self, text: str, windows: list[Any]) -> list[tuple[int, int, Any, Any]]:
+        """One ``session.run`` for ``windows``, padded to the longest row.
+
+        Each row is right-padded to that batch's max length (id ``1``, attention
+        mask ``0``, ``token_type_ids`` zeros when the session has that input).
+        Logits are sliced back to the window's own length before softmax, so a
+        batch of one matches an unpadded per-window forward pass.
+        """
         import numpy as np
 
         assert self._labels is not None and self._session is not None
-        ids = np.asarray([window.ids], dtype=np.int64)
-        mask = np.asarray([window.attention_mask], dtype=np.int64)
+        if not windows:
+            return []
+        lengths = [len(window.ids) for window in windows]
+        width = max(lengths)
+        if width < 1:
+            return []
+        batch = len(windows)
+        ids = np.full((batch, width), _PAD_TOKEN_ID, dtype=np.int64)
+        mask = np.zeros((batch, width), dtype=np.int64)
+        for row, window in enumerate(windows):
+            n = lengths[row]
+            ids[row, :n] = window.ids
+            mask[row, :n] = window.attention_mask
         feed: dict[str, Any] = {}
         for name in self._input_names:
             if name == "input_ids":
@@ -723,14 +749,23 @@ class OnnxNerDetector:
             elif name == "attention_mask":
                 feed[name] = mask
             elif name == "token_type_ids":
-                feed[name] = np.zeros((1, ids.shape[1]), dtype=np.int64)
+                feed[name] = np.zeros((batch, width), dtype=np.int64)
             else:
                 raise RuntimeError(f"unsupported ONNX input {name!r}")
-        logits = self._session.run(None, feed)[0][0]
+        logits = self._session.run(None, feed)[0]
+        if logits.ndim != 3 or logits.shape[0] != batch:
+            raise RuntimeError(f"expected logits [{batch}, L, C], got {tuple(logits.shape)}")
         if logits.shape[-1] != self._labels.n_labels:
             raise RuntimeError(
                 f"logits width {logits.shape[-1]} != id2label size {self._labels.n_labels}"
             )
+        found: list[tuple[int, int, Any, Any]] = []
+        for row, window in enumerate(windows):
+            found.extend(self._window_observations(text, window, logits[row, : lengths[row]]))
+        return found
+
+    def _window_observations(self, text: str, window: Any, logits: Any) -> list[tuple[int, int, Any, Any]]:
+        assert self._labels is not None
         probs = _softmax(logits)
         pooled = self._labels.pool(probs)
         begins = self._labels.begin_probs(probs)
