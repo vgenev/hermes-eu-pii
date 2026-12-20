@@ -172,7 +172,9 @@ Point Hermes `auxiliary` and `compression` routes at the same local endpoint if 
 
 ## Local UI
 
-`hermes eu-pii ui` is a stdlib `http.server` bound to `127.0.0.1` for the life of that process. It does not listen on other interfaces. `--port N` pins the port; omit it and the command prints the port it bound. The URL includes a token minted for that run. Requests without the token are rejected.
+In Hermes Desktop the plugin also ships a native page: `desktop/plugin.js` registers the `/eu-pii` page in the sidebar ("EU PII", codicon `shield`) and is backed by `dashboard/plugin_api.py` (`/api/plugins/eu-pii/*`) calling `panel.py`. It has the same Receipts / Vault / Tools tabs with SDK components; settings stay in the app's own plugin settings page (rendered from `config_schema`).
+
+For every other surface (CLI-only, WebUI, headless) `hermes eu-pii ui` is a stdlib `http.server` bound to `127.0.0.1` for the life of that process. It does not listen on other interfaces. `--port N` pins the port; omit it and the command prints the port it bound. The URL includes a token minted for that run. Requests without the token are rejected.
 
 Tabs are Settings, Receipts, Vault, and Tools. Settings saves go through `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. Vault values are masked until an explicit reveal. The purge button deletes persisted vault rows. Tools is the allowlist advisor: `allow` may be saved, `never` is refused, `review` needs confirmation. `observed` is the receipt `placeholders` count for that tool. The same actions exist as `hermes eu-pii config`, `vault`, and `tools`.
 
