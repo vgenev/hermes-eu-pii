@@ -1,7 +1,7 @@
 # `eu-pii` — Hermes Agent Privacy & Secret Egress Gate (`DESIGN-v0.1.md`)
 
 **Status:** Implementation-ready v0.1 specification  
-**License:** Apache-2.0 (matches `NousResearch/hermes-agent` and `bardsai/eu-pii-anonimization-multilang`)  
+**License:** Apache-2.0, same licence as the upstream model repo `bardsai/eu-pii-anonimization-multilang`; the Hermes Agent runtime is MIT (compatible, separate code)  
 **Target Hermes Runtime:** `>=0.22.0`  
 **Purpose:** Local, zero-egress privacy gate for Hermes Agent that detects EU PII (including GDPR Art. 9 special categories and Bulgarian/Cyrillic identifiers) and secrets **before outbound tool or LLM payloads leave the machine**, enforces a deterministic fail-closed policy (`allow | mask_and_forward | route_local | block`), and writes privacy-safe JSONL audit receipts.
 
@@ -119,6 +119,14 @@ config_schema:
     type: integer
     default: 25
     description: "Rotate receipts.jsonl -> receipts.jsonl.1 once file exceeds this size."
+  persist_vault:
+    type: boolean
+    default: false
+    description: "Persist the session placeholder map to encrypted vault.db. Default keeps the map in RAM."
+  tool_allowlist_overrides:
+    type: object
+    default: {}
+    description: "Map of tool name to allow, deny, or review. Replaces the curated advisor class before the guardrail."
 ```
 
 ### 1.2 User Configuration (`~/.hermes/config.yaml`)
@@ -136,6 +144,8 @@ plugins:
         local_model: "mlx-community/Qwen2.5-7B-Instruct-4bit"
         rehydrate_responses: true
         rehydrate_allowlist_tools: []           # NEVER add external/network tools here
+        persist_vault: false                    # true writes encrypted vault.db
+        tool_allowlist_overrides: {}            # tool name -> allow | deny | review
 ```
 
 ### 1.3 Hook, Middleware & Storage Wiring (`__init__.py::register(ctx)`)
@@ -146,21 +156,58 @@ All persistent files live strictly inside `plugins.plugin_storage.plugin_data_di
 | **Tool egress gate** | `ctx.register_hook("pre_tool_call", on_pre_tool_call)` | Scans recursive string leaves of `args`. Returns `None` (`allow`), `{"action": "modify", "args": masked}` (`mask_and_forward`), or `{"action": "block", "message": ...}` (`block` or `route_local` on non-local tools, since arbitrary tools have no OpenAI local endpoint). |
 | **LLM payload rewriter** | `ctx.register_middleware("llm_request", on_llm_request)` | Scans outbound messages (`messages` for Chat Completions/Anthropic/Bedrock; `input` + `instructions` for Responses API). Stores `Decision` keyed by `api_request_id`. On `mask_and_forward`, returns `{"request": masked_kwargs, "source": "eu-pii", "reason": rule_id}`. On `block`/`route_local`, scrubs sensitive message content in `request` as defense-in-depth for `llm_execution`. |
 | **LLM execution gate & router** | `ctx.register_middleware("llm_execution", on_llm_execution)` | Pops `Decision` for `api_request_id` (if missing → fail closed!). `allow`/`mask_and_forward` → calls `next_call(request)`. `block` → skips `next_call()`, returns synthetic refusal matching `api_mode`. `route_local` → skips `next_call()`, POSTs original unmasked conversation to `local_base_url` (loopback/LAN verified); on missing config or HTTP failure → fails closed to synthetic `block`. |
-| **Reply re-hydrator** | `ctx.register_hook("transform_llm_output", on_transform_output, hold_stream=True)` | Hold streaming when `rehydrate_responses: true` so `[PERSON_1]` never flashes on screen; replaces placeholders from in-memory `SessionVault` before SQLite persistence and UI delivery. |
+| **Reply re-hydrator** | `ctx.register_hook("transform_llm_output", on_transform_output, hold_stream=True)` | Hold streaming when `rehydrate_responses: true` so `[PERSON_1]` never flashes on screen; replaces placeholders from the session vault (RAM, loaded from `vault.db` when `persist_vault` is true, §5.3) before Hermes persists the reply. |
 | **Auxiliary call observer** | `ctx.register_hook("pre_auxiliary_call", on_pre_auxiliary)` | Hermes auxiliary calls (`titling`, `compression`, `vision`) bypass `llm_execution`. Scans payload and writes a receipt (`verdict: "observed_aux_bypass"` if PII hits a non-local auxiliary host) so leakage is never silent. |
-| **Vault purge** | `ctx.register_hook("on_session_end" / "on_session_reset" / "on_session_delete", ...)` | Evicts session placeholder maps (`on_session_reset`/`delete` immediately; `on_session_end` refreshes sliding TTL since Hermes fires `on_session_end` per turn on some gateway surfaces). |
-| **CLI subcommands** | `ctx.register_cli_command("eu-pii", ...)` | Registers `hermes eu-pii {status,fetch-model,test,receipts}`. *(Note: under `plugins.isolation: host`, Hermes skips `register_cli_command`; `python -m eu_pii ...` exposes the identical CLI.)* |
+| **Vault purge** | `ctx.register_hook("on_session_end" / "on_session_reset" / "on_session_delete", ...)` | `on_session_reset` and `on_session_delete` drop the session map immediately. Hermes fires `on_session_delete` for delete and for archive. `on_session_end` refreshes the sliding TTL (Hermes fires it per turn on some gateway surfaces). With `persist_vault`, the same events update or delete `vault.db` rows (§5.3). |
+| **CLI subcommands** | `ctx.register_cli_command("eu-pii", ...)` | Registers `hermes eu-pii {status,fetch-model,test,receipts,ui,config,vault,tools}`. *(Note: under `plugins.isolation: host`, Hermes skips `register_cli_command`; `python -m eu_pii ...` exposes the identical CLI.)* |
 
 ### 1.4 CLI Subcommands (`hermes eu-pii ...`)
 - `hermes eu-pii fetch-model [--preset bardsai-v1] [--force]` — Downloads only the 4 pinned files via stdlib `urllib.request` from `https://huggingface.co/<repo>/resolve/<40-char-sha>/<path>` into `plugin_data_dir("eu-pii") / "models" / <sha[:12]>`, verifies exact byte size + SHA-256 before atomic rename, runs a 1-sentence ONNX smoke inference, and writes `manifest.verified.json`.
 - `hermes eu-pii status [--json]` — Prints model verification state, ONNX provider/latency probe, active policy version & digest, `fail_mode`, `local_base_url` reachability probe, and **warns if Hermes `auxiliary.*` or `compression` routes point to cloud providers**.
 - `hermes eu-pii test [--text "..." | --fixture all]` — Runs Tier 1 + Tier 2 + policy locally and prints detected entity classes, character offsets (lengths only unless `--show-masked` prints the masked text), verdict, `rule_id`, and latency — **never writes test inputs to production `receipts.jsonl`**.
-- `hermes eu-pii receipts [--tail 20] [--verdict block] [--verify]` — Reads and filters `receipts.jsonl` and checks strict zero-raw-PII schema invariants.
+- `hermes eu-pii receipts [--tail 20] [--verdict block] [--verify]` — Reads and filters `receipts.jsonl` and checks strict zero-raw-PII schema invariants, including `placeholders`.
+- `hermes eu-pii ui [--port N] [--open]` — Local UI. See §1.6. Distinct from the optional `proxy` stretch in §1.5.
+- `hermes eu-pii config show` — Prints resolved `plugins.entries.eu-pii.settings`.
+- `hermes eu-pii config set <key> <value>` — Writes one setting by invoking `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. When `<key>` is `rehydrate_allowlist_tools`, the tool-advisor guardrail runs first (§5.4).
+- `hermes eu-pii vault list` — Lists persisted session ids and placeholder tokens. Raw values stay masked.
+- `hermes eu-pii vault purge` — Deletes every `vault.db` row and clears the in-memory maps.
+- `hermes eu-pii tools` / `tools list` — Advisor rows: tool, class, reason, `observed`.
+- `hermes eu-pii tools allow <name> [--confirm]` — Appends `<name>` to `rehydrate_allowlist_tools` after the guardrail. `review` requires `--confirm`.
+- `hermes eu-pii tools disallow <name>` — Removes `<name>` from `rehydrate_allowlist_tools`.
 
 ### 1.5 Optional Zero-Core-Patch Loopback Proxy for Auxiliary Calls
 Because Hermes core's `pre_auxiliary_call` is observer-only today, operators wanting hard blocking/masking on background title/compression calls without patching Hermes core have two built-in options documented in `status`:
 1. **Zero-daemon config pin (recommended):** point `auxiliary` tasks in `config.yaml` at the same `local_base_url` (`http://127.0.0.1:8080/v1`). `eu-pii` verifies local loopback destination in `pre_auxiliary_call` and records `allow`.
 2. **Optional `hermes eu-pii proxy` subcommand (v0.1.1 / stretch):** a 90-line stdlib `http.server` on `127.0.0.1:18991/v1` wrapping the exact same `PrivacyGate` before forwarding upstream, usable as `auxiliary.<task>.base_url`.
+
+### 1.6 Local web UI (`hermes eu-pii ui`)
+
+Operator UI for settings, receipts, the vault, and the tool advisor. It is not the auxiliary proxy in §1.5.
+
+**Binding.** stdlib `http.server`, bound to `127.0.0.1` only, for the lifetime of the process. `--port N` selects the port. With `--port` omitted the process prints the URL it is serving, including the port it bound. `--open` opens that URL. The server does not bind `0.0.0.0` or any non-loopback address, and it adds no outbound network path.
+
+**Token.** Each run mints a fresh unguessable token and puts it in the URL (`?token=`). Every request must carry that token. A missing or wrong token is rejected. The token is not written to `receipts.jsonl`, `vault.db`, or logs.
+
+**Tabs.** Settings, Receipts, Vault, Tools.
+
+**Settings write path.** A save invokes `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. The UI does not write `config.yaml` by hand. Allowlist edits go through the §5.4 guardrail before that command runs: a `never` / `deny` tool is not saved.
+
+**Vault tab.** Rows show session id and placeholder token. Values are masked. An explicit reveal returns one decrypted value. The purge button deletes persisted rows for the vault (same effect as `hermes eu-pii vault purge`).
+
+**Endpoints** (token required on each):
+
+| Method | Path | Role |
+|---|---|---|
+| `GET` | `/` | UI shell. |
+| `GET` | `/api/settings` | Resolved settings. |
+| `POST` | `/api/settings` | One key, written via `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. |
+| `GET` | `/api/receipts` | Tail of `receipts.jsonl`. |
+| `GET` | `/api/vault` | Sessions and placeholders, values masked. |
+| `POST` | `/api/vault/reveal` | One decrypted value, after the explicit reveal. |
+| `POST` | `/api/vault/purge` | Delete persisted rows and clear the in-memory maps. |
+| `GET` | `/api/tools` | Advisor rows: tool, class, reason, `observed`. |
+| `POST` | `/api/tools/allow` | Guardrail, then append to `rehydrate_allowlist_tools`. `review` requires the confirm flag. |
+| `POST` | `/api/tools/disallow` | Remove one name from `rehydrate_allowlist_tools`. |
 
 ---
 
@@ -178,7 +225,7 @@ hermes-eu-pii/
 ├── __init__.py            # register(ctx), Hermes hook/middleware adapters, synthetic responses (~180 LOC)
 ├── tier1.py               # Regex + checksum validators: Secrets/JWT, IBAN, Luhn, BG EGN, Email, Phone, IP (~190 LOC)
 ├── onnx_ner.py            # Pinned HF downloader/verifier + tokenizers sliding-window INT8 ONNX runner (~210 LOC)
-├── gate.py                # Policy loader, span merge, fixpoint masker, in-memory SessionVault, local router (~200 LOC)
+├── gate.py                # Policy loader, span merge, fixpoint masker, SessionVault (§5.3), local router (~200 LOC)
 ├── receipts.py            # 0600 JSONL append writer, size rotation, schema guard (~80 LOC)
 ├── cli.py                 # `hermes eu-pii {status,fetch-model,test,receipts}` handlers (~110 LOC)
 └── tests/
@@ -189,9 +236,12 @@ hermes-eu-pii/
     └── bench_latency.py
 ```
 
+Landing additions beside this layout, not part of the 6-module / ~950 LOC count above: `tools_advice.py` (advisor, §5.4), `vault.db` persistence inside `SessionVault` (§5.3), and the `ui` / `config` / `vault` / `tools` CLI handlers.
+
 **Dependency direction (strictly acyclic):**  
 `__init__.py` / `cli.py` → `gate.py` → (`tier1.py`, `onnx_ner.py`, `receipts.py`).  
-Single state owners: `SessionVault` inside `gate.py` owns placeholder maps; `ReceiptWriter` in `receipts.py` owns disk I/O; `OnnxNerDetector` in `onnx_ner.py` owns the lazily loaded singleton `onnxruntime.InferenceSession` guarded by a `threading.Lock` on init (ONNX `session.run()` itself is thread-safe and lock-free).
+`cli.py` → `tools_advice.py` for the allowlist advisor. The advisor does not import the gate.  
+Single state owners: `SessionVault` inside `gate.py` owns placeholder maps (RAM, plus `vault.db` when `persist_vault` is true, §5.3); `ReceiptWriter` in `receipts.py` owns receipt disk I/O; `OnnxNerDetector` in `onnx_ner.py` owns the lazily loaded singleton `onnxruntime.InferenceSession` guarded by a `threading.Lock` on init (ONNX `session.run()` itself is thread-safe and lock-free).
 
 ---
 
@@ -432,17 +482,18 @@ rules:
 
 ## 5. Reversible Mapping & Threat Model
 
-### 5.1 In-Memory `SessionVault` Lifecycle (`gate.py`)
-- **Structure:** Thread-safe (`threading.RLock`) bounded LRU dictionary in process RAM only:  
-  `_sessions: OrderedDict[session_id, SessionMap]` where `max_sessions = 128`, `max_entries_per_session = 2048`, `idle_ttl_s = 3600`.
+### 5.1 `SessionVault` Lifecycle (`gate.py`)
+- **Structure:** Thread-safe (`threading.RLock`) bounded LRU dictionary. The working copy is process RAM:  
+  `_sessions: OrderedDict[session_id, SessionMap]` where `max_sessions = 128`, `max_entries_per_session = 2048`, `idle_ttl_s = 3600`.  
+  Disk persistence is off unless `persist_vault` is true (§5.3). §8 step 3 records the v0.1 RAM-only build; `persist_vault` is the later opt-in.
 - **Bijective per-session table:**
   - `forward: dict[tuple[str, str], str]` — `(placeholder_prefix, exact_raw_value) -> "[PERSON_1]"`
   - `reverse: dict[str, str]` — `"[PERSON_1]" -> exact_raw_value`
-- **Zero-disk invariant:** `SessionVault` has no serializer, no `__repr__` value dump (`__repr__` prints `"<SessionVault sessions=N entries=M>"` only), never touches `ctx.state`, `sqlite3`, or logs.
+- **Representation:** `__repr__` prints `"<SessionVault sessions=N entries=M>"` only. The vault does not write values into `ctx.state` or into logs. It does not open SQLite unless `persist_vault` is true.
 - **Re-hydration boundaries (preventing cloud-tool exfiltration):**
   1. **Assistant final text (`transform_llm_output` with `hold_stream=True`):** Replaces `[CLASS_N]` tokens in `response_text` for `session_id` before the user sees or stores the reply.
   2. **Tool calls (`pre_tool_call`):** **Default-deny (`rehydrate_allowlist_tools: []`).** If a cloud LLM receives `[IBAN_1]` and calls `web_search(query="[IBAN_1]")`, `eu-pii` MUST NOT re-hydrate `[IBAN_1]` into an outbound tool call — otherwise a prompt-injected cloud model could use any external tool as an oracle to exfiltrate masked PII! Only operator-allowlisted local-only tools (if explicitly configured) receive re-hydrated values.
-- **Teardown:** Immediately cleared on `on_session_reset`, `on_session_delete`, `ctx.on_unload`, and lazily purged on `idle_ttl_s` expiry.
+- **Teardown:** Immediately cleared on `on_session_reset`, `on_session_delete` (Hermes fires this on delete and on archive), `ctx.on_unload`, and lazily purged on `idle_ttl_s` expiry. With `persist_vault`, those deletes also remove the session's `vault.db` rows (§5.3). `on_session_end` refreshes `idle_ttl_s` and does not drop the map.
 
 ### 5.2 Honest v0.1 Threat Model
 
@@ -452,7 +503,63 @@ rules:
 | Plaintext PII/secrets in tool arguments (`web_search`, `browser_exec`, `curl` string args, MCP calls, Slack/email send tools) via `pre_tool_call`. | **Direct shell/code file reads & sockets:** `terminal` running `curl -d @.env ...` or `execute_code` opening raw sockets where the secret never appears in the tool-call argument string. |
 | Raw PII appearing inside `read_file` / `web_extract` / `terminal` **results** from reaching a cloud LLM on the next turn-loop step (`llm_request` scans all `role: "tool"` messages before wire send). | **Non-text / multimodal binary payloads:** Images (screenshots, scanned IDs/prescriptions), PDFs passed by binary URL, and audio/STT streams. |
 | GDPR Art. 9 health/biometric/political/religious text leaking to hosted APIs when mapped to `route_local` or `block`. | **Indirect / quasi-identifier re-identification:** ("the sole pediatric neurosurgeon in Gabrovo hired in May 2024") when no surface NER entity triggers `route_local`. |
-| Silent fail-open on missing ONNX weights, corrupt checksums, inference timeout, or unreachable local LLM backend. | **Prompt injection** that does not carry PII/secrets, **Hermes `safe_worker` runs** (where Hermes disables all plugins), **auxiliary calls** if operator leaves `auxiliary.*` on cloud without proxy, and **local host/root compromise** (Hermes `state.db` still stores local transcripts on the user's disk). |
+| Silent fail-open on missing ONNX weights, corrupt checksums, inference timeout, or unreachable local LLM backend. | **Prompt injection** that does not carry PII/secrets, **Hermes `safe_worker` runs** (where Hermes disables all plugins), **auxiliary calls** if operator leaves `auxiliary.*` on cloud without proxy, and **local host/root compromise** (Hermes `state.db` still stores local transcripts on the user's disk; opt-in `vault.db` is this plugin's at-rest PII store). |
+
+### 5.3 Durable vault (`persist_vault`)
+
+`persist_vault` (bool, default `false`) is the opt-in that writes the in-memory placeholder map to disk. `false` creates neither file and reads neither file. `vault.db` is the one at-rest PII store. Receipts stay zero-PII.
+
+**Paths and modes.** Both files live in the plugin data directory (`<HERMES_HOME>/plugin-data/eu-pii/`), next to the receipts. The directory is mode `0700`. `vault.db` and `vault.key` are mode `0600`.
+
+**Schema** (`vault.db`, SQLite):
+
+```text
+entries
+  session_id   TEXT    NOT NULL
+  placeholder  TEXT    NOT NULL     -- [PERSON_1], [EGN_1], ...
+  ciphertext   TEXT    NOT NULL     -- Fernet token of the raw value
+  last_used    INTEGER NOT NULL     -- unix seconds; the idle TTL does not decrypt
+  PRIMARY KEY (session_id, placeholder)
+```
+
+The row is the reverse map (`placeholder` → value). `prefix` is already inside the token. `last_used` is stored so expiry does not need the plaintext. Session ids and placeholder tokens are not PII; the raw value is the ciphertext.
+
+**Encryption.** `vault.key` holds one Fernet key, created on first persist, never logged, never replaced in order to "fix" a decrypt error. Each raw value is a Fernet token in `ciphertext`.
+
+**Load.** The first mint or rehydrate for a `session_id` loads that session's rows, decrypts them, and fills the RAM `forward` / `reverse` maps from §5.1. Later lookups use RAM. A process restart therefore resolves placeholders that were minted into the vault. Art. 9 scrub tokens (`[HEALTH_1]`) are not reversible entries and stay tokens.
+
+**Lifecycle.**
+
+| Event | Effect when `persist_vault` is true |
+|---|---|
+| Mint or refresh | Upsert the ciphertext and bump `last_used` in RAM and in the row. |
+| `on_session_end` | Bump `last_used` only. Does not delete. |
+| `on_session_reset` | Drop the RAM map and `DELETE` that session's rows. |
+| `on_session_delete` | Same as reset. Hermes fires this hook on delete and on archive, so an archived transcript loses its vault rows. |
+| Idle TTL | `idle_ttl_s` (3600, §5.1). A session whose `last_used` is older is dropped from RAM and from `vault.db`. Sweep on vault use, same lazy clock as the RAM map. |
+| `hermes eu-pii vault purge` and the UI purge button | Delete every row and clear the in-memory maps. |
+| `persist_vault` set back to `false` | Stop reading and writing the file. Leave `vault.db` on disk until purge. |
+| `ctx.on_unload` | Drop RAM. Rows stay so the next process can load them. |
+
+**Failure.** If opening `vault.db`, reading `vault.key`, decrypting a row, or writing a row fails, that process keeps the RAM map and continues. Vault I/O does not flip the egress verdict to fail-open or fail-closed. The key file is not overwritten when decrypt fails. A later restart resolves only rows that still load.
+
+### 5.4 Tool-allowlist advisor (`tools_advice.py`)
+
+`rehydrate_allowlist_tools` is default-deny: a tool receives raw rehydrated values only when its name is on that list (§5.1). `tools_advice.py` classifies the profile's tools so the operator can see which names are candidates. The input is the Hermes tool registry for the profile, including plugin toolsets and MCP servers.
+
+A tool inherits its registry toolset. The allowlist stores the tool name Hermes invokes (`write_file`), not the toolset name (`file`).
+
+| Class | Curated toolsets | Saving into `rehydrate_allowlist_tools` |
+|---|---|---|
+| `allow` | `file`, `skills`, `todo`, `kanban`, `memory`, `session_search`, `clarify`, `whiteboard` | Accepted. `hermes eu-pii tools allow write_file` needs no `--confirm`. |
+| `never` | `web`, `browser`, `terminal`, `code_execution`, `image_gen`, `video_gen`, `tts`, `stt`, `x_search`, `connections`, `delegation`, `computer_use`, `gadget`, `google_meet`, `mobile_device`, `monid`, `a2a`, and every MCP tool | Refused by `eu-pii tools allow`, `eu-pii config set` of this list, and the UI. `hermes config set` is not called. |
+| `review` | `vision`, `cronjob`, `ros2`, any plugin toolset, and unknown (no curated toolset, or not in the registry) | Written only with `tools allow <name> --confirm`, or the UI confirm control. |
+
+Each row carries a short reason (toolset, override, MCP, or unknown) and `observed`: the `placeholders` counts on receipts whose `tool_name` is `tool:<name>` (§6.1).
+
+**Override.** `tool_allowlist_overrides` is a dict of tool name → `allow` | `deny` | `review`. The override replaces the curated class before the guardrail. `deny` is the override spelling of `never` and is refused the same way. A direct edit of `config.yaml` does not pass the guardrail.
+
+**Guardrail.** Effective class `never` (curated never, or override `deny`): the CLI and the UI refuse the save. Effective class `review`: `--confirm` or the UI confirm control. Effective class `allow`: save without confirm. `tools disallow <name>` removes a name and does not require confirm.
 
 ---
 
@@ -463,11 +570,11 @@ File created with `os.open(..., O_CREAT | O_APPEND | O_WRONLY, 0o600)` inside a 
 
 **Exact JSONL record example (1 line per evaluated call):**
 ```json
-{"ts":"2026-12-20T11:42:08.419Z","receipt_id":"rcpt_019b3b8e7f2a7c9184d0e112a9f0","rule_id":"eu_pii.art9_health.detected","verdict":"route_local","entity_classes":{"BG_EGN":1,"HEALTH_DATA":2,"PERSON_NAME":1},"payload_sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","model_rev":"bardsai/eu-pii-anonimization-multilang@ce15d8ff8bf2","policy_version":"eu-pii-default-0.1.0@sha256:4a1e9c2b","profile":"default","tool_name":"llm:chat_completions","latency_ms":19.4}
+{"ts":"2026-12-20T11:42:08.419Z","receipt_id":"rcpt_019b3b8e7f2a7c9184d0e112a9f0","rule_id":"eu_pii.art9_health.detected","verdict":"route_local","entity_classes":{"BG_EGN":1,"HEALTH_DATA":2,"PERSON_NAME":1},"payload_sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","model_rev":"bardsai/eu-pii-anonimization-multilang@ce15d8ff8bf2","policy_version":"eu-pii-default-0.1.0@sha256:4a1e9c2b","profile":"default","tool_name":"llm:chat_completions","latency_ms":19.4,"placeholders":0}
 ```
 
 - **Deterministic `rule_id` tie-breaker:** When multiple classes fire in one payload (above: `BG_EGN` [`mask_and_forward`], `PERSON_NAME` [`mask_and_forward`], `HEALTH_DATA` [`route_local`]), `verdict` takes the lattice maximum (`route_local`) and `rule_id` takes the winning severity's rule (`eu_pii.art9_health.detected`; ties broken by `tier=1` first, then lexical sort on `rule_id`). All triggered classes are still tallied as integer counts in `entity_classes`.
-- **Zero-PII hard check in `receipts.py`:** Before writing, `ReceiptWriter` validates the exact allowlisted top-level keys (`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`) and asserts `all(isinstance(v, int) for v in entity_classes.values())`. Note: `payload_sha256` is the SHA-256 of the canonical outbound payload **salted with a per-install random 32-byte key** (`receipt_hmac.key`, `0600`) via `hmac.new(key, payload_bytes, sha256)` so receipts prove payload identity for audit replay without allowing rainbow-table brute-forcing of standalone 10-digit EGNs!
+- **Zero-PII hard check in `receipts.py`:** Before writing, `ReceiptWriter` validates the exact allowlisted top-level keys (`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`, `placeholders`) and asserts `all(isinstance(v, int) for v in entity_classes.values())`. `placeholders` is an int, default `0`: how many `[CLASS_N]` tokens that tool call carried (the tokens the model emitted, before allowlisted rehydration). A chat receipt stays `0`. A `tool:write_file` receipt whose arguments contained two such tokens records `2`. The advisor shows this field as `observed` (§5.4). Note: `payload_sha256` is the SHA-256 of the canonical outbound payload **salted with a per-install random 32-byte key** (`receipt_hmac.key`, `0600`) via `hmac.new(key, payload_bytes, sha256)` so receipts prove payload identity for audit replay without allowing rainbow-table brute-forcing of standalone 10-digit EGNs!
 
 ### 6.2 How External BYO Crosswalks Work (Zero ISO Text Bundled)
 `eu-pii` ships **zero** regulatory prose or copyrighted ISO text; its only compliance contract is the stable `rule_id` string in `receipts.jsonl`. An enterprise DPO or auditor maintains their own private `crosswalk.yaml` outside the plugin repository mapping each `rule_id` to their licensed control framework IDs (e.g., GDPR articles, EU AI Act articles, ISO/IEC 27001:2022 Annex A control IDs, or ISO/IEC 42001:2023 A.x IDs). Any offline reporter (`duckdb`, `jq`, Python script, SIEM) left-joins `receipts.jsonl` on `rule_id` against `crosswalk.yaml` at audit time to render control-grouped evidence tables (`count(verdict)`, `p95(latency_ms)`, `0 fail-open events`). Adding a new standard (e.g., NIS2, DORA, national health rules) or updating internal control wording edits only the external `crosswalk.yaml` — zero plugin code, policy rules, or historical receipts ever change.
@@ -516,6 +623,8 @@ All 5 gates must exit `0` (`&&`-chained) before tagging `v0.1.0` or opening a ca
 ---
 
 ## 8. Weekend Build Plan (5 Ordered Steps)
+
+This table is the v0.1 weekend plan (RAM-only vault, four CLI commands). The durable vault, the local UI, and the tool advisor are §5.3, §1.6, and §5.4.
 
 | Step | Time | Scope | Exact Exit Criterion |
 |---|---|---|---|
