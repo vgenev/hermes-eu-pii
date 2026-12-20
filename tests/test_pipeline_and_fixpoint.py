@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from eu_pii import cli
 from eu_pii.gate import (
     DEFAULT_POLICY_PATH,
     Policy,
@@ -551,7 +552,6 @@ def test_rule_id_tie_break() -> None:
         "https://127.255.255.254/v1",
         "http://localhost",
         "http://localhost:11434/v1",
-        "http://foo.localhost/v1",
         "http://[::1]:8080/v1",
         "http://10.1.2.3/v1",
         "http://192.168.1.20:8000/v1",
@@ -574,6 +574,10 @@ def test_is_local_endpoint(url: str) -> None:
         "http://169.254.1.1/v1",
         "http://example.com",
         "http://localhost.example.com/v1",
+        "http://foo.localhost/v1",
+        "http://foo.localhost",
+        "https://a.b.localhost/v1",
+        "http://localhost.localhost/v1",
         "",
         "file://localhost/etc/passwd",
         "file://127.0.0.1/etc/passwd",
@@ -651,3 +655,182 @@ def test_route_local_requires_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("eu_pii.gate.urllib.request.build_opener", boom)
     with pytest.raises(RouteLocalError):
         route_local_chat({"messages": []}, base_url="http://127.0.0.1:9", model="m")
+
+
+def _person_gate(text: str, *spans: tuple[int, int, str]) -> tuple[SessionVault, PrivacyGate]:
+    detected = [DetectedSpan(start, end, entity, 0.99, tier=2) for start, end, entity in spans]
+    vault = SessionVault()
+    return vault, PrivacyGate(detector=_Detector(detected), vault=vault)
+
+
+def test_mint_vault_false_masks_without_storing() -> None:
+    text = "Ivan sees Ivan"
+    vault, gate = _person_gate(text, (0, 4, "PERSON_NAME"), (10, 14, "PERSON_NAME"))
+    dry = gate.decide(text, session_id="obs", mint_vault=False)
+    assert dry.verdict == "mask_and_forward"
+    assert dry.masked_text == "[PERSON_1] sees [PERSON_1]"
+    assert "Ivan" not in (dry.masked_text or "")
+    assert len(vault) == 0
+    assert vault.rehydrate("obs", dry.masked_text or "") == dry.masked_text
+    # The dry-run must not consume vault counters. A later real mint starts at 1.
+    kept = gate.decide("Ivan", session_id="obs", mint_vault=True)
+    assert kept.masked_text == "[PERSON_1]"
+    assert len(vault) == 1
+    assert vault.rehydrate("obs", kept.masked_text or "") == "Ivan"
+
+
+def test_mint_vault_true_stores_and_rehydrates() -> None:
+    text = "Meet Ivan"
+    vault, gate = _person_gate(text, (5, 9, "PERSON_NAME"))
+    kept = gate.decide(text, session_id="s", mint_vault=True)
+    assert kept.verdict == "mask_and_forward"
+    assert kept.masked_text == "Meet [PERSON_1]"
+    assert len(vault) == 1
+    assert vault.rehydrate("s", kept.masked_text or "") == text
+    again = gate.decide(text, session_id="s")
+    assert again.masked_text == "Meet [PERSON_1]"
+    assert len(vault) == 1
+
+
+def test_mint_vault_false_block_does_not_open_a_session() -> None:
+    secret = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    vault = SessionVault()
+    gate = PrivacyGate(
+        detector=_Detector([DetectedSpan(0, len(secret), "AUTH_SECRET", 1.0, tier=1)]),
+        vault=vault,
+    )
+    dry = gate.decide(secret, session_id="block", mint_vault=False)
+    assert dry.verdict == "block"
+    assert dry.masked_text == "[SECRET_1]"
+    assert secret not in (dry.masked_text or "")
+    assert len(vault) == 0
+    assert vault.rehydrate("block", dry.masked_text or "") == dry.masked_text
+
+
+def test_date_time_and_url_are_allow_rules() -> None:
+    policy = Policy.load()
+    date_time = policy.rule_for("DATE_TIME")
+    assert date_time.action == Action.ALLOW
+    assert date_time.placeholder == "DATE_TIME"
+    assert date_time.rule_id == "eu_pii.date_time.detected"
+    url = policy.rule_for("URL")
+    assert url.action == Action.ALLOW
+    assert url.placeholder == "URL"
+    assert url.rule_id == "eu_pii.url.detected"
+    document = policy.rule_for("DOCUMENT_REFERENCE")
+    assert document.action == Action.ALLOW
+    assert document.placeholder == "DOC_REF"
+    assert document.rule_id == "eu_pii.document_ref.detected"
+    bundled = DEFAULT_POLICY_PATH.read_text(encoding="utf-8")
+    assert "eu_pii.document_reference.detected" not in bundled
+
+    text = "See 2024-01-02 at https://example.com/a"
+    gate = PrivacyGate(
+        detector=_Detector(
+            [
+                DetectedSpan(4, 14, "DATE_TIME", 0.9, tier=2),
+                DetectedSpan(18, len(text), "URL", 0.9, tier=2),
+            ]
+        )
+    )
+    decision = gate.decide(text, session_id="ctx")
+    assert decision.verdict == "allow"
+    assert decision.rule_id == ""
+    assert decision.masked_text == text
+    assert len(gate.vault) == 0
+
+
+def _bind_status(monkeypatch: pytest.MonkeyPatch, tmp_path, settings: dict[str, object]) -> list[tuple[object, ...]]:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("EU_PII_MODEL_BASE", raising=False)
+    dialed: list[tuple[object, ...]] = []
+
+    def closed(*args: object, **kwargs: object) -> None:
+        dialed.append(args)
+        raise OSError("refused")
+
+    monkeypatch.setattr(cli.socket, "create_connection", closed)
+    cli.bind_settings(settings)
+    return dialed
+
+
+def test_status_rejects_public_base_without_connecting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dialed = _bind_status(
+        monkeypatch,
+        tmp_path,
+        {"local_base_url": "https://api.openai.com/v1", "local_model": "gpt-4o"},
+    )
+    try:
+        assert cli.main(["status", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["local_base_url"] == "https://api.openai.com/v1"
+        assert payload["local_reachable"] is False
+        assert payload["local_endpoint_rejected"] is True
+        assert payload["local_model"] == "gpt-4o"
+        assert payload["local_model_missing"] is False
+        assert "eu-pii: local_base_url is not a local endpoint" in payload["warnings"]
+        assert dialed == []
+
+        assert cli.main(["status"]) == 0
+        text = capsys.readouterr()
+        assert "local_base_url=https://api.openai.com/v1" in text.out
+        assert "local_reachable=no" in text.out
+        assert "local_endpoint_rejected=yes" in text.out
+        assert "eu-pii: local_base_url is not a local endpoint" in text.err
+        assert dialed == []
+    finally:
+        cli.bind_settings(None)
+
+
+def test_status_rejects_foo_localhost_without_connecting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dialed = _bind_status(
+        monkeypatch,
+        tmp_path,
+        {"local_base_url": "http://foo.localhost/v1", "local_model": "local"},
+    )
+    try:
+        assert cli.main(["status", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["local_endpoint_rejected"] is True
+        assert payload["local_reachable"] is False
+        assert dialed == []
+        assert is_local_endpoint("http://foo.localhost/v1") is False
+    finally:
+        cli.bind_settings(None)
+
+
+def test_status_flags_empty_local_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dialed = _bind_status(
+        monkeypatch,
+        tmp_path,
+        {"local_base_url": "http://127.0.0.1:9/v1", "local_model": ""},
+    )
+    try:
+        assert cli.main(["status", "--json"]) == 0
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        assert payload["local_base_url"] == "http://127.0.0.1:9/v1"
+        assert payload["local_reachable"] is False
+        assert payload["local_endpoint_rejected"] is False
+        assert payload["local_model"] == ""
+        assert payload["local_model_missing"] is True
+        assert "eu-pii: local_base_url is set but local_model is empty" in payload["warnings"]
+        assert "eu-pii: local_base_url is set but local_model is empty" in captured.err
+        assert dialed == [(("127.0.0.1", 9),)]
+
+        assert cli.main(["status"]) == 0
+        text = capsys.readouterr()
+        assert "local_base_url=http://127.0.0.1:9/v1" in text.out
+        assert "local_reachable=no" in text.out
+        assert "local_endpoint_rejected=no" in text.out
+        assert "local_model=(empty)" in text.out
+        assert "local_model_missing=yes" in text.out
+        assert "eu-pii: local_base_url is set but local_model is empty" in text.err
+    finally:
+        cli.bind_settings(None)
