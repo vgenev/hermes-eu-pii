@@ -50,7 +50,7 @@ import threading
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from . import cli
@@ -302,12 +302,24 @@ def _walk_strings(value: Any, prefix: tuple[Any, ...] = ()) -> list[tuple[tuple[
     return found
 
 
+_ID_VALUE_PREFIXES = ("call_", "toolu_", "fc_", "msg_", "resp_", "rs_", "ws_")
+
+
+def _is_protocol_id_value(text: str) -> bool:
+    """True only for a whole string shaped like a provider protocol id."""
+    return text.startswith(_ID_VALUE_PREFIXES) and len(text) >= 12 and not any(ch.isspace() for ch in text)
+
+
 def _payload_strings(value: Any, path: tuple[Any, ...]) -> list[tuple[tuple[Any, ...], str]]:
-    """Every string leaf under a payload object. Protocol-id keys are skipped; id-shaped text is not."""
+    """Every string leaf under a payload object.
+
+    A key named like a protocol id is skipped only when its VALUE is actually id-shaped, so a tool
+    result such as ``{"id": "8001010008"}`` is still scanned.
+    """
     found: list[tuple[tuple[Any, ...], str]] = []
     for leaf, text in _walk_strings(value, path):
         key = leaf[-1] if leaf else None
-        if isinstance(key, str) and key in _PROTOCOL_ID_KEYS:
+        if isinstance(key, str) and key in _PROTOCOL_ID_KEYS and _is_protocol_id_value(text):
             continue
         found.append((leaf, text))
     return found
@@ -1149,7 +1161,11 @@ class _Plugin:
             if allowlisted and not will_block and (rehydrated or combined.verdict != "allow"):
                 self._receipt(self._cleared(session, combined), _canonical(payload), f"tool:{name}", force=True)
             elif combined.verdict != "allow":
-                self._receipt(combined, _canonical(payload), f"tool:{name}")
+                receipt = combined
+                if will_block and combined.verdict != "block":
+                    # Tools cannot route local; the receipt records what actually happened.
+                    receipt = replace(combined, verdict="block")
+                self._receipt(receipt, _canonical(payload), f"tool:{name}")
             elif self.gate.log_allows:
                 self._receipt(combined, _canonical(payload), f"tool:{name}")
             if will_block:

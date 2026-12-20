@@ -1091,3 +1091,53 @@ def test_fail_mode_route_local_missing_model_blocks_when_local_is_dead(boot, tmp
     assert rows
     assert {row["verdict"] for row in rows} == {"block"}
     assert {row["rule_id"] for row in rows} == {"eu_pii.route_local_unavailable.fail_closed"}
+
+
+def test_protocol_id_key_with_real_value_is_still_scanned(boot) -> None:
+    """A tool payload key named ``id`` is skipped only when its value is a protocol id."""
+    ctx, _plugin = boot()
+    request = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": _TOOLU_ID, "name": "lookup", "input": {"id": "8001010008"}},
+                ],
+            }
+        ]
+    }
+    rewritten, seen, result = _llm(
+        ctx,
+        text="x",
+        session_id="idkey",
+        request_id="idkey-1",
+        request=request,
+        api_mode="anthropic_messages",
+    )
+    assert rewritten is not None
+    assert rewritten["source"] == "eu-pii"
+    assert "8001010008" not in json.dumps(rewritten["request"])
+    assert len(seen) == 1
+    assert result == {"forwarded": True}
+
+
+def test_tool_block_on_route_local_verdict_logs_block_receipt(boot, tmp_path: Path) -> None:
+    """Tools cannot route local: a blocked tool call records verdict ``block``, not ``route_local``."""
+    ctx, plugin = boot(
+        {
+            "fail_mode": "route_local",
+            "local_base_url": "http://127.0.0.1:9",
+            "local_model": "eu-pii-test",
+            "local_timeout_s": 2,
+        }
+    )
+    plugin.gate.detector.model_dir = tmp_path / "missing-model"
+    blocked = ctx.hooks["pre_tool_call"](
+        tool_name="web_search",
+        args={"query": "hello"},
+        session_id="tool-route",
+    )
+    assert blocked is not None and blocked["action"] == "block"
+    rows = [row for row in plugin.receipts.read() if row.get("tool_name") == "tool:web_search"]
+    assert rows
+    assert rows[-1]["verdict"] == "block"
