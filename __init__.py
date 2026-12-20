@@ -46,16 +46,18 @@ if __name__ == "__init__" and not __package__:
 import copy
 import json
 import logging
+import re
 import threading
+import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from types import SimpleNamespace
+from dataclasses import dataclass
 from typing import Any
 
 from . import cli
-from .gate import Decision, Policy, PrivacyGate, RouteLocalError, SessionVault, is_local_endpoint, route_local_chat
+from .gate import Decision, Policy, PrivacyGate, RouteLocalError, SessionVault, is_local_endpoint
 from .onnx_ner import OnnxNerDetector, model_dir
-from .receipts import ReceiptWriter
+from .receipts import ReceiptWriter, receipt_problems
 
 __all__ = ["register"]
 
@@ -67,6 +69,34 @@ _MAX_DECISIONS = 256
 _SCAN_KEYS = ("messages", "system", "input", "instructions")
 _UNCAUGHT = (KeyboardInterrupt, SystemExit, GeneratorExit)
 _VERDICT_RANK = {"allow": 0, "mask_and_forward": 1, "route_local": 2, "block": 3}
+# Protocol identifiers live on the wire beside user text. They are not secrets.
+_PROTOCOL_ID_KEYS = frozenset({
+    "tool_call_id",
+    "id",
+    "call_id",
+    "item_id",
+    "response_item_id",
+    "previous_response_id",
+    "tool_use_id",
+    "toolUseId",
+})
+_TEXT_KEYS = frozenset({"content", "text", "system", "instructions", "input", "arguments", "output"})
+_ARGUMENT_OBJECT_KEYS = frozenset({"arguments", "input"})
+_PROTOCOL_ID_RE = re.compile(r"^(?:call_|toolu_|fc_|msg_|resp_|rs_|ws_)[A-Za-z0-9_-]+$")
+_ANTHROPIC_STOP = {
+    "stop": "end_turn",
+    "length": "max_tokens",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "content_filter": "refusal",
+}
+_BEDROCK_STOP = {
+    "stop": "end_turn",
+    "length": "max_tokens",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "content_filter": "content_filtered",
+}
 
 _STATE: "_Plugin | None" = None
 
@@ -84,26 +114,112 @@ def _refusal_text(rule_id: str) -> str:
     return f"eu-pii blocked this request ({rule})."
 
 
+@dataclass
+class _TextBlock:
+    type: str
+    text: str
+
+
+@dataclass
+class _ToolUseBlock:
+    type: str
+    id: str
+    name: str
+    input: Any
+
+
+@dataclass
+class _FunctionBody:
+    name: str | None
+    arguments: str | None = None
+
+
+@dataclass
+class _ToolCall:
+    id: str | None
+    type: str | None
+    function: _FunctionBody
+
+
+@dataclass
+class _ChatMessage:
+    role: str
+    content: str | None
+    tool_calls: Any = None
+    refusal: Any = None
+
+
+@dataclass
+class _ChatChoice:
+    index: int
+    finish_reason: str | None
+    message: _ChatMessage
+
+
+@dataclass
+class _ChatCompletion:
+    choices: list[Any]
+    usage: Any = None
+    model: str = "eu-pii"
+
+
+@dataclass
+class _AnthropicMessage:
+    content: list[Any]
+    stop_reason: str
+    stop_sequence: Any = None
+    usage: Any = None
+    model: str = "eu-pii"
+
+
+@dataclass
+class _CodexPart:
+    type: str
+    text: str
+
+
+@dataclass
+class _CodexItem:
+    type: str
+    role: str
+    status: str
+    content: list[Any]
+
+
+@dataclass
+class _CodexResponse:
+    output: list[Any]
+    status: str
+    output_text: str
+    incomplete_details: Any = None
+    error: Any = None
+
+
 def synthetic_refusal(api_mode: str | None, rule_id: str) -> Any:
-    """Transport-valid refusal. The text names ``rule_id`` and never contains payload text."""
+    """Transport-valid refusal. The text names ``rule_id`` and never contains payload text.
+
+    Chat, Anthropic, and Codex shapes are dataclasses so the plugin host's
+    ``decode(encode(x))`` restores attribute access (``Record``). ``SimpleNamespace``
+    becomes ``Opaque`` and fails ``validate_response``. Bedrock stays a plain dict.
+    """
     text = _refusal_text(rule_id)
     mode = api_mode or "chat_completions"
     if mode == "anthropic_messages":
-        return SimpleNamespace(
-            content=[SimpleNamespace(type="text", text=text)],
+        return _AnthropicMessage(
+            content=[_TextBlock(type="text", text=text)],
             stop_reason="end_turn",
             stop_sequence=None,
             usage=None,
             model="eu-pii",
         )
     if mode == "codex_responses":
-        return SimpleNamespace(
+        return _CodexResponse(
             output=[
-                SimpleNamespace(
+                _CodexItem(
                     type="message",
                     role="assistant",
                     status="completed",
-                    content=[SimpleNamespace(type="output_text", text=text)],
+                    content=[_CodexPart(type="output_text", text=text)],
                 )
             ],
             status="completed",
@@ -116,12 +232,12 @@ def synthetic_refusal(api_mode: str | None, rule_id: str) -> Any:
             "output": {"message": {"role": "assistant", "content": [{"text": text}]}},
             "stopReason": "end_turn",
         }
-    return SimpleNamespace(
+    return _ChatCompletion(
         choices=[
-            SimpleNamespace(
+            _ChatChoice(
                 index=0,
                 finish_reason="stop",
-                message=SimpleNamespace(
+                message=_ChatMessage(
                     role="assistant",
                     content=text,
                     tool_calls=None,
@@ -140,24 +256,106 @@ def _tool_block_message(tool_name: str, rule_id: str) -> str:
     return f"eu-pii blocked tool {name} ({rule})."
 
 
+def _is_protocol_id(text: str) -> bool:
+    return _PROTOCOL_ID_RE.fullmatch(text) is not None
+
+
 def _walk_strings(value: Any, prefix: tuple[Any, ...] = ()) -> list[tuple[tuple[Any, ...], str]]:
-    """String leaves of JSON-like containers, addressed by a path of dict keys / list indexes."""
+    """String leaves of JSON-like containers, addressed by a path of dict keys / list indexes.
+
+    Tuples are walked like lists. Odd shapes (sets, bytes, custom objects) are skipped
+    and never raise.
+    """
     if isinstance(value, str):
         return [(prefix, value)]
     found: list[tuple[tuple[Any, ...], str]] = []
-    if isinstance(value, Mapping):
-        for key, item in value.items():
+    try:
+        if isinstance(value, Mapping):
+            pairs: list[tuple[Any, Any]] = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            pairs = list(enumerate(value))
+        else:
+            return []
+    except (TypeError, ValueError, AttributeError):
+        return []
+    for key, item in pairs:
+        try:
             found.extend(_walk_strings(item, prefix + (key,)))
-    elif isinstance(value, (list, tuple)):
-        for index, item in enumerate(value):
-            found.extend(_walk_strings(item, prefix + (index,)))
+        except (TypeError, ValueError, AttributeError):
+            continue
     return found
+
+
+def _argument_strings(value: Any, path: tuple[Any, ...]) -> list[tuple[tuple[Any, ...], str]]:
+    """Tool-argument leaves. Arguments are scanned; a value that is only a protocol id is not."""
+    found: list[tuple[tuple[Any, ...], str]] = []
+    for leaf, text in _walk_strings(value, path):
+        if _is_protocol_id(text):
+            continue
+        found.append((leaf, text))
+    return found
+
+
+def _llm_text_leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple[Any, ...], str]]:
+    """Text-bearing strings of an outbound LLM request.
+
+    Protocol identifier fields (``id``, ``tool_call_id``, ``call_id``, …) and strings that
+    are themselves a known id shape (``call_*``, ``toolu_*``, ``fc_*``, ``msg_*``, ``resp_*``,
+    ``rs_*``, ``ws_*``) are not scanned. ``tool_calls[].function.arguments`` and object-shaped
+    ``input`` are scanned.
+    """
+    try:
+        if isinstance(value, str):
+            if _is_protocol_id(value):
+                return []
+            return [(path, value)]
+        if isinstance(value, (list, tuple)):
+            found: list[tuple[tuple[Any, ...], str]] = []
+            for index, item in enumerate(value):
+                child = path + (index,)
+                try:
+                    if isinstance(item, str):
+                        if not _is_protocol_id(item):
+                            found.append((child, item))
+                    elif isinstance(item, (list, tuple, Mapping)):
+                        found.extend(_llm_text_leaves(item, child))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+            return found
+        if isinstance(value, Mapping):
+            found = []
+            try:
+                items = list(value.items())
+            except (TypeError, ValueError, AttributeError):
+                return []
+            for key, item in items:
+                if not isinstance(key, str) or key in _PROTOCOL_ID_KEYS:
+                    continue
+                child = path + (key,)
+                try:
+                    if isinstance(item, str):
+                        if key in _TEXT_KEYS and not _is_protocol_id(item):
+                            found.append((child, item))
+                    elif key in _ARGUMENT_OBJECT_KEYS and isinstance(item, Mapping):
+                        found.extend(_argument_strings(item, child))
+                    elif isinstance(item, (list, tuple, Mapping)):
+                        found.extend(_llm_text_leaves(item, child))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+            return found
+    except (TypeError, ValueError, AttributeError):
+        return []
+    return []
 
 
 def _assign(root: Any, path: tuple[Any, ...], value: str) -> None:
     cursor = root
     for key in path[:-1]:
-        cursor = cursor[key]
+        nxt = cursor[key]
+        if isinstance(nxt, tuple):
+            nxt = list(nxt)
+            cursor[key] = nxt
+        cursor = nxt
     cursor[path[-1]] = value
 
 
@@ -226,21 +424,227 @@ def _combine(decisions: list[Decision], *, session_id: str) -> Decision:
     )
 
 
-def _as_namespace(value: Any) -> Any:
-    if isinstance(value, dict):
-        return SimpleNamespace(**{str(key): _as_namespace(item) for key, item in value.items()})
-    if isinstance(value, list):
-        return [_as_namespace(item) for item in value]
-    return value
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """A local chat hop must not bounce the unmasked payload off this machine."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise RouteLocalError("local endpoint redirected")
 
 
-def _chat_completion(payload: Mapping[str, Any]) -> SimpleNamespace:
-    """OpenAI ChatCompletion JSON → the attribute shape ``ChatCompletionsTransport`` accepts."""
-    converted = _as_namespace(dict(payload))
-    choices = getattr(converted, "choices", None)
-    if not isinstance(choices, list) or not choices:
+def _local_chat_body(source: Mapping[str, Any], model: str) -> dict[str, Any]:
+    """OpenAI-compatible body that keeps system, instructions, and tools."""
+    body: dict[str, Any] = {"model": model, "stream": False}
+    messages = source.get("messages")
+    if not messages:
+        messages = source.get("input")
+    if not messages:
+        raise RouteLocalError("local route has no messages")
+    body["messages"] = messages
+    system = source.get("system")
+    if system not in (None, "", []):
+        body["system"] = system
+    instructions = source.get("instructions")
+    if instructions not in (None, "", []):
+        body["instructions"] = instructions
+    tools = source.get("tools")
+    if tools:
+        body["tools"] = tools
+    return body
+
+
+def _post_local_chat(
+    source: Mapping[str, Any],
+    *,
+    base_url: str,
+    model: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """POST the original payload to a loopback OpenAI-compatible ``/chat/completions``."""
+    if not is_local_endpoint(base_url):
+        raise RouteLocalError("refusing non-local endpoint")
+    payload = json.dumps(_local_chat_body(source, model), ensure_ascii=False).encode("utf-8")
+    endpoint = base_url.rstrip("/") + "/chat/completions"
+    request = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect)
+    try:
+        with opener.open(request, timeout=timeout_s) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            raw = response.read()
+    except RouteLocalError:
+        raise
+    except Exception as exc:
+        raise RouteLocalError("local endpoint request failed") from exc
+    if not isinstance(status, int) or status < 200 or status >= 300:
+        raise RouteLocalError("local endpoint HTTP error")
+    try:
+        parsed = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise RouteLocalError("local endpoint returned non-JSON") from exc
+    if not isinstance(parsed, dict):
         raise RouteLocalError("local endpoint returned no choices")
-    return converted
+    return parsed
+
+
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def _parse_arguments(raw: Any) -> Any:
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"raw": raw} if raw else {}
+        return parsed if isinstance(parsed, dict) else {"raw": parsed}
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    return {}
+
+
+def _chat_tool_calls(raw: list[Any]) -> list[_ToolCall] | None:
+    calls: list[_ToolCall] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function")
+        function = function if isinstance(function, Mapping) else {}
+        name = function.get("name")
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
+        calls.append(
+            _ToolCall(
+                id=item.get("id") if isinstance(item.get("id"), str) else None,
+                type=item.get("type") if isinstance(item.get("type"), str) else "function",
+                function=_FunctionBody(name=name if isinstance(name, str) else None, arguments=arguments),
+            )
+        )
+    return calls or None
+
+
+def _anthropic_blocks(text: str, tool_calls: list[Any]) -> list[Any]:
+    blocks: list[Any] = []
+    if text or not tool_calls:
+        blocks.append(_TextBlock(type="text", text=text))
+    for item in tool_calls:
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function")
+        function = function if isinstance(function, Mapping) else {}
+        name = function.get("name")
+        blocks.append(
+            _ToolUseBlock(
+                type="tool_use",
+                id=item.get("id") if isinstance(item.get("id"), str) else "",
+                name=name if isinstance(name, str) else "",
+                input=_parse_arguments(function.get("arguments")),
+            )
+        )
+    return blocks
+
+
+def _choice_parts(payload: Mapping[str, Any]) -> tuple[str, str, list[Any], str]:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        raise RouteLocalError("local endpoint returned no choices")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, Mapping):
+        raise RouteLocalError("local endpoint returned no choices")
+    finish = choice.get("finish_reason") or "stop"
+    if not isinstance(finish, str) or not finish:
+        finish = "stop"
+    tool_calls = message.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        tool_calls = []
+    model = payload.get("model")
+    return _message_text(message.get("content")), finish, tool_calls, model if isinstance(model, str) else "eu-pii"
+
+
+def _completion_for_mode(payload: Mapping[str, Any], mode: str) -> Any:
+    """ChatCompletion JSON → the response shape ``api_mode``'s transport validates."""
+    text, finish, tool_calls, model = _choice_parts(payload)
+    if mode == "anthropic_messages":
+        return _AnthropicMessage(
+            content=_anthropic_blocks(text, tool_calls),
+            stop_reason=_ANTHROPIC_STOP.get(finish, "end_turn"),
+            stop_sequence=None,
+            usage=None,
+            model=model,
+        )
+    if mode == "codex_responses":
+        return _CodexResponse(
+            output=[
+                _CodexItem(
+                    type="message",
+                    role="assistant",
+                    status="completed",
+                    content=[_CodexPart(type="output_text", text=text)],
+                )
+            ],
+            status="completed",
+            output_text=text,
+            incomplete_details=None,
+            error=None,
+        )
+    if mode == "bedrock_converse":
+        content: list[dict[str, Any]] = []
+        if text or not tool_calls:
+            content.append({"text": text})
+        for item in tool_calls:
+            if not isinstance(item, Mapping):
+                continue
+            function = item.get("function")
+            function = function if isinstance(function, Mapping) else {}
+            name = function.get("name")
+            content.append(
+                {
+                    "toolUse": {
+                        "toolUseId": item.get("id") if isinstance(item.get("id"), str) else "",
+                        "name": name if isinstance(name, str) else "",
+                        "input": _parse_arguments(function.get("arguments")),
+                    }
+                }
+            )
+        return {
+            "output": {"message": {"role": "assistant", "content": content}},
+            "stopReason": _BEDROCK_STOP.get(finish, "end_turn"),
+        }
+    return _ChatCompletion(
+        choices=[
+            _ChatChoice(
+                index=0,
+                finish_reason=finish,
+                message=_ChatMessage(
+                    role="assistant",
+                    content=text,
+                    tool_calls=_chat_tool_calls(tool_calls),
+                    refusal=None,
+                ),
+            )
+        ],
+        usage=None,
+        model=model,
+    )
 
 
 class _Leaf:
@@ -332,8 +736,8 @@ class _Plugin:
             fail_closed=True,
         )
 
-    def _receipt(self, decision: Decision, payload: bytes, tool_name: str) -> None:
-        if decision.verdict == "allow" and not self.gate.log_allows:
+    def _receipt(self, decision: Decision, payload: bytes, tool_name: str, *, force: bool = False) -> None:
+        if decision.verdict == "allow" and not self.gate.log_allows and not force:
             return
         verdict = decision.verdict if decision.verdict in _VERDICT_RANK else "block"
         try:
@@ -349,6 +753,46 @@ class _Plugin:
             )
         except Exception:
             logger.warning("eu-pii receipt write failed (%s)", type(tool_name).__name__ if False else tool_name)
+
+    def _receipt_aux_bypass(self, decision: Decision, payload: bytes, tool_name: str) -> None:
+        """Write ``observed_aux_bypass`` when the receipt schema accepts it.
+
+        The observer cannot block. A schema that only allows
+        ``allow | mask_and_forward | route_local | block`` must not receive a fake ``block``.
+        """
+        if not _observed_aux_schema_ok():
+            logger.warning(
+                "eu-pii auxiliary bypass of %s was not written: receipts schema does not accept observed_aux_bypass",
+                tool_name,
+            )
+            return
+        try:
+            self.receipts.write(
+                verdict="observed_aux_bypass",
+                rule_id=str(decision.rule_id or ""),
+                entity_classes=dict(decision.entity_classes),
+                payload=payload if isinstance(payload, bytes) else b"",
+                tool_name=str(tool_name or ""),
+                model_rev=str(decision.model_rev or ""),
+                policy_version=self.gate.policy.version_string,
+                latency_ms=float(decision.latency_ms or 0.0),
+            )
+        except Exception:
+            logger.warning("eu-pii auxiliary receipt write failed")
+
+    def _cleared(self, session_id: str, source: Decision) -> Decision:
+        """Allow-receipt for a rehydrated allowlisted tool. The raw value was sent; nothing was masked."""
+        return Decision(
+            verdict="allow",
+            rule_id="",
+            entity_classes=dict(source.entity_classes),
+            spans=(),
+            masked_text=None,
+            latency_ms=float(source.latency_ms or 0.0),
+            session_id=session_id,
+            model_rev=str(source.model_rev or ""),
+            fail_closed=False,
+        )
 
     def _leaves(self, pairs: list[tuple[tuple[Any, ...], str]], *, session_id: str, rehydrate: bool) -> list[_Leaf]:
         leaves: list[_Leaf] = []
@@ -379,9 +823,17 @@ class _Plugin:
                 rehydrate=allowlisted,
             )
             combined = _combine([leaf.decision for leaf in leaves], session_id=session)
-            if combined.verdict != "allow":
+            will_block = bool(combined.fail_closed) or _rank(combined.verdict) >= _rank("route_local")
+            rehydrated = allowlisted and any(leaf.scanned != leaf.text for leaf in leaves)
+            # Allowlisted tools are not masked. A rehydrated leaf, or a scan that would have
+            # masked, is an allow: the raw value is what actually leaves.
+            if allowlisted and not will_block and (rehydrated or combined.verdict != "allow"):
+                self._receipt(self._cleared(session, combined), _canonical(payload), f"tool:{name}", force=True)
+            elif combined.verdict != "allow":
                 self._receipt(combined, _canonical(payload), f"tool:{name}")
-            if combined.fail_closed or _rank(combined.verdict) >= _rank("route_local"):
+            elif self.gate.log_allows:
+                self._receipt(combined, _canonical(payload), f"tool:{name}")
+            if will_block:
                 return {"action": "block", "message": _tool_block_message(name, combined.rule_id)}
             replacements: list[tuple[tuple[Any, ...], str]] = []
             for leaf in leaves:
@@ -434,12 +886,14 @@ class _Plugin:
             pairs: list[tuple[tuple[Any, ...], str]] = []
             for key in _SCAN_KEYS:
                 if key in current:
-                    pairs.extend(_walk_strings(current[key], (key,)))
+                    pairs.extend(_llm_text_leaves(current[key], (key,)))
             leaves = self._leaves(pairs, session_id=session, rehydrate=False)
             combined = _combine([leaf.decision for leaf in leaves], session_id=session)
             combined.original_request = original
             self.decisions.put(request_id, combined)
             if combined.verdict == "allow":
+                if self.gate.log_allows:
+                    self._receipt(combined, _canonical(original), f"llm:{mode}")
                 return None
             self._receipt(combined, _canonical(original), f"llm:{mode}")
             replacements: list[tuple[tuple[Any, ...], str]] = []
@@ -487,8 +941,8 @@ class _Plugin:
         if not base:
             return _unavailable()
         try:
-            payload = route_local_chat(source, base_url=base, model=model, timeout_s=timeout)
-            return _chat_completion(payload)
+            payload = _post_local_chat(source, base_url=base, model=model, timeout_s=timeout)
+            return _completion_for_mode(payload, mode)
         except RouteLocalError:
             return _unavailable()
         except Exception:
@@ -574,9 +1028,9 @@ class _Plugin:
             if is_local_endpoint(base_url or ""):
                 return None
             session = str(session_id or "")
-            pairs = _walk_strings(request_messages) if request_messages is not None else []
-            if isinstance(system_prompt, str) and system_prompt:
-                pairs.append(((), system_prompt))
+            pairs = _llm_text_leaves(request_messages) if request_messages is not None else []
+            if isinstance(system_prompt, str) and system_prompt and not _is_protocol_id(system_prompt):
+                pairs.append((("system_prompt",), system_prompt))
             leaves = self._leaves(pairs, session_id=session, rehydrate=False)
             if not leaves:
                 return None
@@ -591,7 +1045,7 @@ class _Plugin:
             if combined.verdict == "allow":
                 return None
             texts = [leaf.text for leaf in leaves]
-            self._receipt(combined, _canonical(texts), f"aux:{task}")
+            self._receipt_aux_bypass(combined, _canonical(texts), f"aux:{task}")
             logger.warning(
                 "eu-pii observed auxiliary bypass of %s (verdict=%s rule_id=%s)",
                 task,
@@ -720,29 +1174,140 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
     }
 
 
-def register(ctx: Any) -> None:
-    """Register eu-pii hooks, middleware, CLI subcommand and unload cleanup with *ctx*."""
+class _UnloadedPolicy:
+    """Stand-in so receipts still have a ``policy_version`` when the file could not be loaded."""
+
+    version_string = "eu-pii-unloaded"
+
+
+class _FailClosedGate:
+    """Every scanned call blocks. Installed when ``register`` cannot load a policy."""
+
+    def __init__(self) -> None:
+        self.log_allows = False
+        self.policy = _UnloadedPolicy()
+        self.detector = None
+
+    def decide(
+        self,
+        text: str,
+        *,
+        session_id: str = "",
+        tool_name: str = "",
+        model_rev: str = "",
+    ) -> Decision:
+        del text, tool_name
+        return Decision(
+            verdict="block",
+            rule_id="eu_pii.model_error.fail_closed",
+            entity_classes={},
+            spans=(),
+            masked_text=None,
+            latency_ms=0.0,
+            session_id=session_id or "",
+            model_rev=model_rev if isinstance(model_rev, str) else "",
+            fail_closed=True,
+        )
+
+
+def _observed_aux_schema_ok() -> bool:
+    """True when ``receipt_problems`` accepts ``verdict="observed_aux_bypass"``."""
+    sample = {
+        "ts": "2026-01-01T00:00:00.000Z",
+        "receipt_id": "rcpt_" + ("ab" * 14),
+        "rule_id": "eu_pii.secret_key.detected",
+        "verdict": "observed_aux_bypass",
+        "entity_classes": {},
+        "payload_sha256": "ab" * 32,
+        "model_rev": "",
+        "policy_version": "v",
+        "profile": "",
+        "tool_name": "aux:titling",
+        "latency_ms": 0.0,
+    }
+    return receipt_problems(sample) == []
+
+
+def _fallback_settings() -> dict[str, Any]:
+    defaults = cli.SETTINGS_DEFAULTS
+    return {
+        "enabled_gate": True,
+        "policy_path": "",
+        "fail_mode": "block",
+        "model_preset": defaults["model_preset"],
+        "ner_timeout_ms": defaults["ner_timeout_ms"],
+        "local_base_url": "",
+        "local_model": "",
+        "local_timeout_s": defaults["local_timeout_s"],
+        "rehydrate_responses": False,
+        "rehydrate_allowlist_tools": [],
+        "receipts_max_mb": defaults["receipts_max_mb"],
+    }
+
+
+def _install_fail_closed(ctx: Any, settings: dict[str, Any]) -> None:
+    """Register the hooks with a gate that blocks every scanned call. Never raises."""
     global _STATE
-    settings = _settings_from_ctx(ctx)
-    cli.bind_settings(settings)
-    policy_path = settings["policy_path"].strip()
-    policy = Policy.load(policy_path or None)
-    preset = settings["model_preset"]
+    armed = dict(settings)
+    armed["enabled_gate"] = True
     try:
-        directory: Path = model_dir(preset)
+        cli.bind_settings(armed)
     except Exception:
-        logger.warning("eu-pii model preset %s is unknown; scans will fail closed", preset)
-        directory = Path("/nonexistent/eu-pii-model")
-        preset = "bardsai-v1"
-    detector = OnnxNerDetector(directory, timeout_ms=int(settings["ner_timeout_ms"]), preset=preset)
-    vault = SessionVault()
-    gate = PrivacyGate(
-        policy=policy,
-        detector=detector,
-        vault=vault,
-        fail_mode=settings["fail_mode"],
-    )
-    receipts = ReceiptWriter(max_mb=settings["receipts_max_mb"])
-    plugin = _Plugin(settings=settings, gate=gate, vault=vault, receipts=receipts)
+        logger.warning("eu-pii could not bind settings")
+    try:
+        max_mb = int(armed.get("receipts_max_mb") or cli.SETTINGS_DEFAULTS["receipts_max_mb"])
+    except (TypeError, ValueError):
+        max_mb = int(cli.SETTINGS_DEFAULTS["receipts_max_mb"])
+    receipts = ReceiptWriter(max_mb=max_mb)
+    plugin = _Plugin(settings=armed, gate=_FailClosedGate(), vault=SessionVault(), receipts=receipts)
     _STATE = plugin
     plugin.attach(ctx)
+
+
+def register(ctx: Any) -> None:
+    """Register eu-pii hooks, middleware, CLI subcommand and unload cleanup with *ctx*.
+
+    Never raises. A bad ``policy_path`` logs a warning and installs a fail-closed gate so
+    Hermes does not end up with no gate at all.
+    """
+    global _STATE
+    try:
+        settings = _settings_from_ctx(ctx)
+        cli.bind_settings(settings)
+        policy_path = str(settings.get("policy_path") or "").strip()
+        try:
+            policy = Policy.load(policy_path or None)
+        except Exception as exc:
+            logger.warning(
+                "eu-pii policy %s failed to load (%s); scans will fail closed",
+                policy_path or "(default)",
+                type(exc).__name__,
+            )
+            _install_fail_closed(ctx, settings)
+            return
+        preset = settings["model_preset"]
+        try:
+            directory: Path = model_dir(preset)
+        except Exception:
+            logger.warning("eu-pii model preset %s is unknown; scans will fail closed", preset)
+            directory = Path("/nonexistent/eu-pii-model")
+            preset = "bardsai-v1"
+        detector = OnnxNerDetector(directory, timeout_ms=int(settings["ner_timeout_ms"]), preset=preset)
+        vault = SessionVault()
+        gate = PrivacyGate(
+            policy=policy,
+            detector=detector,
+            vault=vault,
+            fail_mode=settings["fail_mode"],
+        )
+        receipts = ReceiptWriter(max_mb=settings["receipts_max_mb"])
+        plugin = _Plugin(settings=settings, gate=gate, vault=vault, receipts=receipts)
+        _STATE = plugin
+        plugin.attach(ctx)
+    except Exception as exc:
+        logger.warning("eu-pii register failed (%s); scans will fail closed", type(exc).__name__)
+        if _STATE is None:
+            try:
+                _install_fail_closed(ctx, _fallback_settings())
+            except Exception as inner:
+                logger.warning("eu-pii fail-closed install failed (%s)", type(inner).__name__)
