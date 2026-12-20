@@ -19,6 +19,7 @@ __all__ = [
     "SessionVault",
     "Decision",
     "PrivacyGate",
+    "resolve_overlaps",
     "RouteLocalError",
     "is_local_endpoint",
     "route_local_chat",
