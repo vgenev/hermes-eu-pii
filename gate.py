@@ -1,4 +1,4 @@
-"""Policy loading, span merge, fixpoint masking, in-memory SessionVault, local router.
+"""Policy loading, span merge, fixpoint masking, SessionVault, local router.
 
 Dependency direction: ``__init__.py`` / ``cli.py`` -> ``gate.py`` -> (``tier1.py``,
 ``onnx_ner.py``, ``receipts.py``) -> ``types.py``.
@@ -9,10 +9,15 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
+import os
 import re
+import secrets
+import sqlite3
 import threading
 import time
 import urllib.request
+from base64 import urlsafe_b64encode
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +41,10 @@ __all__ = [
     "RouteLocalError",
     "is_local_endpoint",
     "route_local_chat",
+    "vault_db_path",
 ]
+
+logger = logging.getLogger("eu_pii.gate")
 
 DEFAULT_POLICY_PATH = Path(__file__).with_name("policy.example.yaml")
 
@@ -255,12 +263,63 @@ class _Session:
         self.last_used: float = 0.0
 
 
+def _token_order(token: str) -> tuple[str, int]:
+    """``(prefix, number)`` from ``[PREFIX_N]``. Prefix may itself contain underscores."""
+    body = token[1:-1] if len(token) >= 2 and token.startswith("[") and token.endswith("]") else token
+    prefix, sep, number_text = body.rpartition("_")
+    if not sep:
+        return body, 0
+    try:
+        return prefix, int(number_text)
+    except ValueError:
+        return body, 0
+
+
+def _write_new_file(path: Path, data: bytes) -> None:
+    """Create ``path`` with mode ``0o600`` and write ``data``. Removes the file on failure."""
+    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("vault file write failed")
+            view = view[written:]
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.chmod(path, 0o600)
+
+
+def vault_db_path() -> Path:
+    """SQLite file for the opt-in session vault: ``<plugin data dir>/vault.db``.
+
+    The directory is the one receipts already resolve (``plugin_data_dir("eu-pii")``
+    or ``$HERMES_HOME/plugin-data/eu-pii``).
+    """
+    from .receipts import _default_data_dir
+
+    return _default_data_dir() / "vault.db"
+
+
 class SessionVault:
-    """RAM-only, bounded LRU map of session placeholders <-> raw values.
+    """Bounded LRU map of session placeholders <-> raw values.
+
+    ``db_path=None`` (the default) is RAM-only: no file, no key, no serializer.
+    A path stores each new mapping in SQLite. The raw span is Fernet-encrypted
+    before it is written; the key file and the database are mode ``0o600`` and
+    the parent directory is mode ``0o700``. Values never appear in ``__repr__``
+    or in log records.
 
     Structure per session: ``forward[(placeholder_prefix, raw)] -> "[PERSON_1]"`` and
-    ``reverse["[PERSON_1]"] -> raw``. No serializer, no disk write, no ``__repr__`` dump.
-    ``max_sessions=128``, ``max_entries_per_session=2048``, ``idle_ttl_s=3600``.
+    ``reverse["[PERSON_1]"] -> raw``. ``max_sessions=128``, ``max_entries_per_session=2048``,
+    ``idle_ttl_s=3600``. In-process expiry uses ``time.monotonic``; rows on disk expire
+    by wall-clock ``last_used_at`` when that session is next loaded.
     """
 
     def __init__(
@@ -269,12 +328,201 @@ class SessionVault:
         max_sessions: int = 128,
         max_entries_per_session: int = 2048,
         idle_ttl_s: float = 3600.0,
+        db_path: Path | str | None = None,
     ) -> None:
+        """Open ``db_path`` when given. A failure logs once and keeps the RAM map."""
         self.max_sessions = max_sessions
         self.max_entries_per_session = max_entries_per_session
         self.idle_ttl_s = idle_ttl_s
         self._lock = threading.RLock()
         self._sessions: OrderedDict[str, _Session] = OrderedDict()
+        self._conn: sqlite3.Connection | None = None
+        self._fernet: Any = None
+        self._loaded: set[str] = set()
+        self._touched: dict[str, float] = {}
+        self._warned = False
+        self._unreadable_warned = False
+        if db_path is not None:
+            try:
+                self._open(Path(db_path))
+            except Exception as exc:
+                self._degrade(exc)
+
+    @property
+    def persisted(self) -> bool:
+        """True when ``db_path`` was set and the database is still open."""
+        return self._conn is not None
+
+    def close(self) -> None:
+        """Close the SQLite connection. Later calls on this instance stay in memory."""
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+            self._fernet = None
+            if conn is None:
+                return
+            try:
+                conn.close()
+            except Exception as exc:
+                self._warn_once(exc)
+
+    def _warn_once(self, exc: Exception) -> None:
+        if self._warned:
+            return
+        self._warned = True
+        logger.warning(
+            "eu-pii session vault persistence unavailable (%s); continuing in memory",
+            type(exc).__name__,
+        )
+
+    def _degrade(self, exc: Exception) -> None:
+        """Drop the database after a sqlite, key, or Fernet failure. Never raises."""
+        conn = self._conn
+        self._conn = None
+        self._fernet = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._warn_once(exc)
+
+    def _note_unreadable(self, exc: Exception) -> None:
+        if self._unreadable_warned:
+            return
+        self._unreadable_warned = True
+        logger.warning("eu-pii session vault skipped an unreadable entry (%s)", type(exc).__name__)
+
+    def _open(self, path: Path) -> None:
+        if path.exists() and not path.is_file():
+            raise IsADirectoryError(path)
+        parent = path.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(parent, 0o700)
+        key = self._load_key(parent / "vault.key")
+        self._fernet = self._build_fernet(key)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(path, 0o600)
+        conn = sqlite3.connect(str(path), check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_entries (
+                    session_id TEXT NOT NULL,
+                    token TEXT NOT NULL,
+                    value BLOB NOT NULL,
+                    prefix TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_used_at REAL NOT NULL,
+                    PRIMARY KEY (session_id, token)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS session_entries_session_id ON session_entries(session_id)"
+            )
+            conn.commit()
+            os.chmod(path, 0o600)
+        except Exception:
+            conn.close()
+            raise
+        self._conn = conn
+
+    def _load_key(self, path: Path) -> bytes:
+        try:
+            existing = path.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if len(existing) != 32:
+                raise OSError("vault key has an unexpected length")
+            os.chmod(path, 0o600)
+            return existing
+        key = secrets.token_bytes(32)
+        try:
+            _write_new_file(path, key)
+        except FileExistsError:
+            existing = path.read_bytes()
+            if len(existing) != 32:
+                raise OSError("vault key has an unexpected length") from None
+            os.chmod(path, 0o600)
+            return existing
+        return key
+
+    def _build_fernet(self, key_bytes: bytes) -> Any:
+        from cryptography.fernet import Fernet
+
+        # The on-disk key stays 32 random bytes. Fernet wants the urlsafe form of a digest.
+        return Fernet(urlsafe_b64encode(hashlib.sha256(key_bytes).digest()))
+
+    def _persist_mint(
+        self,
+        session_id: str,
+        token: str,
+        prefix: str,
+        number: int,
+        raw_text: str,
+    ) -> None:
+        conn = self._conn
+        fernet = self._fernet
+        if conn is None or fernet is None:
+            return
+        try:
+            blob = fernet.encrypt(raw_text.encode("utf-8"))
+            now = time.time()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO session_entries (
+                    session_id, token, value, prefix, number, created_at, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, token, blob, prefix, number, now, now),
+            )
+            conn.commit()
+        except Exception as exc:
+            self._degrade(exc)
+
+    def _delete_session_rows(self, session_id: str) -> None:
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            conn.execute("DELETE FROM session_entries WHERE session_id = ?", (session_id,))
+            conn.commit()
+        except Exception as exc:
+            self._degrade(exc)
+
+    def _delete_token_row(self, session_id: str, token: str) -> None:
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            conn.execute(
+                "DELETE FROM session_entries WHERE session_id = ? AND token = ?",
+                (session_id, token),
+            )
+            conn.commit()
+        except Exception as exc:
+            self._degrade(exc)
+
+    def _delete_all_rows(self) -> None:
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            conn.execute("DELETE FROM session_entries")
+            conn.commit()
+        except Exception as exc:
+            self._degrade(exc)
+
+    def _forget(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+        self._loaded.discard(session_id)
+        self._touched.pop(session_id, None)
+        self._delete_session_rows(session_id)
 
     def _purge_expired(self, now: float) -> None:
         stale = [
@@ -283,23 +531,98 @@ class SessionVault:
             if now - session.last_used >= self.idle_ttl_s
         ]
         for session_id in stale:
-            del self._sessions[session_id]
+            self._forget(session_id)
+
+    def _load_session(self, session: _Session, session_id: str) -> None:
+        """Pull one session's rows into RAM. Expired rows are deleted; ciphertext stays encrypted."""
+        conn = self._conn
+        fernet = self._fernet
+        if conn is None or fernet is None:
+            return
+        try:
+            rows = conn.execute(
+                """
+                SELECT token, value, prefix, number, last_used_at
+                FROM session_entries WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchall()
+        except Exception as exc:
+            self._degrade(exc)
+            return
+        now = time.time()
+        stale: list[str] = []
+        for token, blob, prefix, number, last_used_at in rows:
+            token_s = str(token)
+            try:
+                used = float(last_used_at)
+            except (TypeError, ValueError):
+                stale.append(token_s)
+                continue
+            # Wall clock, unlike the monotonic clock used for the in-process LRU.
+            if now - used >= self.idle_ttl_s:
+                stale.append(token_s)
+                continue
+            try:
+                prefix_s = str(prefix)
+                number_i = int(number)
+            except (TypeError, ValueError):
+                stale.append(token_s)
+                continue
+            current = session.counters.get(prefix_s, 0)
+            if number_i > current:
+                session.counters[prefix_s] = number_i
+            try:
+                raw = fernet.decrypt(bytes(blob)).decode("utf-8")
+            except Exception as exc:
+                self._note_unreadable(exc)
+                continue
+            key = (prefix_s, raw)
+            if key not in session.forward:
+                session.forward[key] = token_s
+            session.reverse.setdefault(token_s, raw)
+        if not stale or self._conn is None:
+            return
+        try:
+            self._conn.executemany(
+                "DELETE FROM session_entries WHERE session_id = ? AND token = ?",
+                [(session_id, token) for token in stale],
+            )
+            self._conn.commit()
+        except Exception as exc:
+            self._degrade(exc)
 
     def _get_session(self, session_id: str, now: float, *, create: bool) -> _Session | None:
         self._purge_expired(now)
         session = self._sessions.get(session_id)
         if session is None:
-            if not create:
+            if self._conn is not None and session_id not in self._loaded:
+                session = _Session()
+                self._load_session(session, session_id)
+                self._loaded.add(session_id)
+                if not session.forward and not create:
+                    return None
+                self._sessions[session_id] = session
+            elif not create:
                 return None
-            session = _Session()
-            self._sessions[session_id] = session
+            else:
+                session = _Session()
+                self._sessions[session_id] = session
+                self._loaded.add(session_id)
+        elif session_id not in self._loaded and self._conn is not None:
+            self._load_session(session, session_id)
+            self._loaded.add(session_id)
         session.last_used = now
+        self._touched[session_id] = time.time()
         self._sessions.move_to_end(session_id)
         while len(self._sessions) > self.max_sessions > 0:
-            self._sessions.popitem(last=False)
+            dropped_id, _dropped = self._sessions.popitem(last=False)
+            self._loaded.discard(dropped_id)
+            self._touched.pop(dropped_id, None)
+            self._delete_session_rows(dropped_id)
         return self._sessions.get(session_id)
 
-    def _mint(self, session: _Session, prefix: str, raw_text: str) -> str:
+    def _mint(self, session_id: str, session: _Session, prefix: str, raw_text: str) -> str:
         key = (prefix, raw_text)
         existing = session.forward.get(key)
         if existing is not None:
@@ -308,6 +631,7 @@ class SessionVault:
         while session.forward and len(session.forward) >= self.max_entries_per_session:
             _old_key, dropped = session.forward.popitem(last=False)
             session.reverse.pop(dropped, None)
+            self._delete_token_row(session_id, dropped)
         number = session.counters.get(prefix, 0) + 1
         token = f"[{prefix}_{number}]"
         while token in session.reverse:
@@ -316,6 +640,7 @@ class SessionVault:
         session.counters[prefix] = number
         session.forward[key] = token
         session.reverse[token] = raw_text
+        self._persist_mint(session_id, token, prefix, number, raw_text)
         return token
 
     def get_or_mint(self, session_id: str, placeholder_prefix: str, raw_text: str) -> str:
@@ -324,7 +649,7 @@ class SessionVault:
             session = self._get_session(session_id, time.monotonic(), create=True)
             if session is None:
                 raise RuntimeError("session vault cannot store a session")
-            return self._mint(session, placeholder_prefix, raw_text)
+            return self._mint(session_id, session, placeholder_prefix, raw_text)
 
     def scrub_token(self, session_id: str, placeholder_prefix: str) -> str:
         """A ``[PREFIX_N]`` token that is not mapped to any raw value.
@@ -360,11 +685,117 @@ class SessionVault:
     def evict(self, session_id: str) -> None:
         """Drop one session immediately (``on_session_reset`` / ``on_session_delete``)."""
         with self._lock:
-            self._sessions.pop(session_id, None)
+            self._forget(session_id)
 
     def clear(self) -> None:
+        """Drop every session from RAM and from the database."""
         with self._lock:
             self._sessions.clear()
+            self._loaded.clear()
+            self._touched.clear()
+            self._delete_all_rows()
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """Sessions in RAM and on disk, newest ``last_used_at`` first.
+
+        Each dict is ``{"session_id", "entries", "last_used_at"}``. ``entries`` counts
+        live mappings. A session that has not been touched in this process reports the
+        newest stored ``last_used_at``.
+        """
+        with self._lock:
+            found: dict[str, dict[str, Any]] = {}
+            conn = self._conn
+            if conn is not None:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT session_id, COUNT(*), MAX(last_used_at)
+                        FROM session_entries GROUP BY session_id
+                        """
+                    ).fetchall()
+                except Exception as exc:
+                    self._degrade(exc)
+                    rows = []
+                for session_id, count, last_used in rows:
+                    found[str(session_id)] = {
+                        "session_id": str(session_id),
+                        "entries": int(count),
+                        "last_used_at": float(last_used),
+                    }
+            for session_id, session in self._sessions.items():
+                live = len(session.forward)
+                item = found.get(session_id)
+                if item is None:
+                    found[session_id] = {
+                        "session_id": session_id,
+                        "entries": live,
+                        "last_used_at": self._touched.get(session_id, session.last_used),
+                    }
+                    continue
+                # Persisted sessions keep the stored wall-clock stamp. RAM is the
+                # live entry count once this process has loaded the session.
+                if session_id in self._loaded:
+                    item["entries"] = live
+            listed = list(found.values())
+            listed.sort(key=lambda item: item["last_used_at"], reverse=True)
+            return listed
+
+    def entries(self, session_id: str) -> list[tuple[str, str]]:
+        """``(token, raw_value)`` pairs for one session, sorted by prefix then number.
+
+        Values are raw. Callers that show them must mask first.
+        """
+        with self._lock:
+            session = self._get_session(session_id, time.monotonic(), create=False)
+            if session is None:
+                return []
+            ranked = [
+                (*_token_order(token), token, raw) for token, raw in session.reverse.items()
+            ]
+            ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+            return [(token, raw) for _prefix, _number, token, raw in ranked]
+
+    def purge(self, session_id: str | None = None) -> int:
+        """Delete one session, or every session when ``session_id`` is ``None``.
+
+        Returns how many stored entries were removed.
+        """
+        with self._lock:
+            if session_id is None:
+                count = self._entry_count(None)
+                self._sessions.clear()
+                self._loaded.clear()
+                self._touched.clear()
+                self._delete_all_rows()
+                return count
+            count = self._entry_count(session_id)
+            self._forget(session_id)
+            return count
+
+    def _entry_count(self, session_id: str | None) -> int:
+        conn = self._conn
+        disk = 0
+        if conn is not None:
+            try:
+                if session_id is None:
+                    row = conn.execute("SELECT COUNT(*) FROM session_entries").fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM session_entries WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
+                disk = int(row[0]) if row else 0
+            except Exception as exc:
+                self._degrade(exc)
+                disk = 0
+        if session_id is None:
+            ram = sum(len(session.forward) for session in self._sessions.values())
+        else:
+            session = self._sessions.get(session_id)
+            ram = len(session.forward) if session is not None else 0
+        if self._conn is None:
+            return ram
+        return max(ram, disk)
 
     def __len__(self) -> int:
         """Number of live sessions (``forgets`` expired sessions first)."""

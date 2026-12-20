@@ -22,6 +22,7 @@ python_dependencies:
   - "tokenizers>=0.19.0,<1.0.0"
   - "numpy>=1.26.0,<3.0.0"
   - "pyyaml>=6.0,<7.0"
+  - "cryptography>=42.0.0,<52.0.0"
 config_schema:
   enabled_gate:
     type: boolean
@@ -75,3 +76,7 @@ config_schema:
     type: integer
     default: 25
     description: "Rotate receipts.jsonl -> receipts.jsonl.1 once file exceeds this size."
+  persist_vault:
+    type: boolean
+    default: false
+    description: "Persist the session placeholder<->value map to an encrypted SQLite vault (vault.db, mode 0600) so placeholders in old transcripts resolve after a restart. Purged on session delete/archive and by idle TTL."
