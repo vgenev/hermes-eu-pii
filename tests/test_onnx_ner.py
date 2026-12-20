@@ -69,18 +69,31 @@ def test_model_rev_and_unknown_preset() -> None:
 def test_model_dir_base_overrides_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     explicit = tmp_path / "explicit"
     monkeypatch.setenv("EU_PII_MODEL_BASE", str(tmp_path / "from-env"))
+    monkeypatch.setenv("EU_PII_MODEL_DIR", str(tmp_path / "from-dir"))
     assert model_dir(base=explicit) == explicit / "ce15d8ff8bf2"
     assert model_dir("bardsai-v3", base=explicit) == explicit / "091984b5fbce"
 
 
 def test_model_dir_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("EU_PII_MODEL_DIR", raising=False)
     monkeypatch.setenv("EU_PII_MODEL_BASE", str(tmp_path))
     assert model_dir() == tmp_path / "ce15d8ff8bf2"
     assert model_dir("bardsai-v3") == tmp_path / "091984b5fbce"
 
 
+def test_model_dir_env_dir_is_full_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    full = tmp_path / "models" / "custom"
+    monkeypatch.setenv("EU_PII_MODEL_DIR", str(full))
+    monkeypatch.setenv("EU_PII_MODEL_BASE", str(tmp_path / "base"))
+    assert model_dir() == full
+    assert model_dir("bardsai-v3") == full
+    explicit = tmp_path / "explicit"
+    assert model_dir(base=explicit) == explicit / "ce15d8ff8bf2"
+
+
 def test_model_dir_hermes_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("EU_PII_MODEL_BASE", raising=False)
+    monkeypatch.delenv("EU_PII_MODEL_DIR", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     assert model_dir() == tmp_path / "plugin-data" / "eu-pii" / "models" / "ce15d8ff8bf2"
 

@@ -28,7 +28,7 @@ import yaml
 
 from .gate import Policy, PolicyError, PrivacyGate, is_local_endpoint
 from .onnx_ner import ModelVerificationError, OnnxNerDetector, fetch_model, model_dir, verify_model
-from .receipts import ReceiptWriter
+from .receipts import ReceiptSchemaError, ReceiptWriter
 
 __all__ = [
     "setup_cli",
@@ -462,12 +462,26 @@ def cmd_test(args: argparse.Namespace) -> int:
 
 
 def cmd_receipts(args: argparse.Namespace) -> int:
-    """Print/filter ``receipts.jsonl`` (``--tail``, ``--verdict``) and ``--verify`` the schema."""
+    """Print/filter ``receipts.jsonl`` (``--tail``, ``--verdict``) and ``--verify`` the schema.
+
+    ``--verify`` reads the log as raw lines. A malformed line is reported (line number
+    and field name only) and the command exits non-zero instead of raising.
+    ``--json`` prints one JSON object in either case.
+    """
     settings = current_settings()
     writer = ReceiptWriter(max_mb=float(settings.get("receipts_max_mb") or 25))
-    problems = writer.verify() if args.verify else []
     tail = args.tail if isinstance(args.tail, int) else 20
-    records = writer.read(tail=tail, verdict=args.verdict or None)
+    problems = writer.verify() if args.verify else []
+    records: list[dict[str, Any]] = []
+    if not problems:
+        try:
+            records = writer.read(tail=tail, verdict=args.verdict or None)
+        except ReceiptSchemaError as exc:
+            if not args.verify:
+                raise
+            message = str(exc).strip() or "line"
+            problems = [message]
+            records = []
     if getattr(args, "json", False):
         print(json.dumps({"problems": problems, "receipts": records}, ensure_ascii=False, indent=2))
     else:

@@ -152,7 +152,12 @@ def test_bulgarian_art9_routes_local(gate: PrivacyGate, detector: OnnxNerDetecto
     # Measured bardsai-v1 labels the street as LOCATION (allow); it stays in the clear.
     assert "ул. Шипка 14" in masked
     assert "POSTAL_ADDRESS" not in decision.entity_classes
-    assert gate.vault.rehydrate("art9", masked) == ART9
+    # mask_and_forward spans rehydrate; the route_local health span is only a scrub token.
+    restored = gate.vault.rehydrate("art9", masked)
+    assert "Иван Георгиев" in restored
+    assert "8001010008" in restored
+    assert "[HEALTH_1]" in restored
+    assert _HEALTH_PHRASE not in restored
     for prev, nxt in zip(spans, spans[1:]):
         assert prev.end <= nxt.start
 
@@ -398,6 +403,95 @@ def test_missing_detector_fail_closed() -> None:
     assert decision.masked_text is None
 
 
+@pytest.mark.parametrize(
+    ("error", "rule_id"),
+    [
+        (ModelVerificationError("gone", reason="missing"), "eu_pii.model_missing.fail_closed"),
+        (ModelVerificationError("bad", reason="checksum"), "eu_pii.model_checksum_mismatch.fail_closed"),
+        (ModelTimeoutError("slow"), "eu_pii.model_timeout.fail_closed"),
+        (RuntimeError("boom"), "eu_pii.model_error.fail_closed"),
+    ],
+)
+def test_fail_mode_route_local(error: BaseException, rule_id: str) -> None:
+    gate = PrivacyGate(detector=_Detector(error=error), fail_mode="route_local")
+    decision = gate.decide("hello", session_id="fc")
+    again = PrivacyGate(detector=_Detector(error=error), fail_mode="route_local").decide("hello", session_id="fc")
+    assert decision.verdict == "route_local"
+    assert decision.fail_closed is True
+    assert decision.rule_id == rule_id
+    assert decision.masked_text is None
+    assert (again.verdict, again.rule_id, again.fail_closed) == ("route_local", rule_id, True)
+
+
+def test_fail_mode_route_local_missing_model() -> None:
+    decision = PrivacyGate(detector=None, fail_mode="route_local").decide("Иван", session_id="s")
+    again = PrivacyGate(detector=None, fail_mode="route_local").decide("Иван", session_id="s")
+    assert decision.verdict == "route_local"
+    assert decision.fail_closed is True
+    assert decision.rule_id == "eu_pii.model_missing.fail_closed"
+    assert decision.masked_text is None
+    assert again.verdict == decision.verdict
+    assert again.rule_id == decision.rule_id
+    assert PrivacyGate(detector=None, fail_mode="nope").decide("x").verdict == "block"
+
+
+def test_block_placeholder_is_not_rehydrated() -> None:
+    secret = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    text = f"my key is {secret}"
+    gate = PrivacyGate(policy=Policy.load(), detector=_Detector([]))
+    decision = gate.decide(text, session_id="s2")
+    assert decision.verdict == "block"
+    assert decision.masked_text == "my key is [SECRET_1]"
+    assert secret not in (decision.masked_text or "")
+    assert gate.vault.rehydrate("s2", "Echo: [SECRET_1]") == "Echo: [SECRET_1]"
+    assert gate.mask(decision.masked_text or "", "s2") == decision.masked_text
+
+
+def test_route_local_span_is_not_rehydrated_but_mask_is() -> None:
+    name = "Иван Георгиев"
+    phrase = "инсулинозависим"
+    text = f"{name} {phrase}"
+    gate = PrivacyGate(
+        detector=_Detector(
+            [
+                DetectedSpan(0, len(name), "PERSON_NAME", 0.99, tier=2),
+                DetectedSpan(len(name) + 1, len(text), "HEALTH_DATA", 0.99, tier=2),
+            ]
+        )
+    )
+    decision = gate.decide(text, session_id="mix")
+    assert decision.verdict == "route_local"
+    assert decision.masked_text == "[PERSON_1] [HEALTH_1]"
+    restored = gate.vault.rehydrate("mix", decision.masked_text or "")
+    assert restored == f"{name} [HEALTH_1]"
+    assert gate.mask(decision.masked_text or "", "mix") == decision.masked_text
+
+
+def test_decide_empty_and_non_str() -> None:
+    gate = PrivacyGate(detector=None)
+    empty = gate.decide("")
+    assert empty.verdict == "allow"
+    assert empty.fail_closed is False
+    assert empty.rule_id == ""
+    assert empty.masked_text == ""
+    assert empty.spans == ()
+
+    blank = gate.decide(None)
+    assert blank.verdict == "allow"
+    assert blank.fail_closed is False
+    assert blank.masked_text == ""
+
+    empty_bytes = gate.decide(b"")
+    assert empty_bytes.verdict == "allow"
+    assert empty_bytes.masked_text == ""
+
+    secret = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    coerced = PrivacyGate(detector=_Detector([])).decide(f"my key is {secret}".encode())
+    assert coerced.verdict == "block"
+    assert coerced.masked_text == "my key is [SECRET_1]"
+    assert coerced.fail_closed is False
+
+
 def test_threshold_and_placeholder_immunity() -> None:
     text = "8001010008 Ivan"
     low = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.10, tier=2)])).scan(text)
@@ -463,9 +557,6 @@ def test_rule_id_tie_break() -> None:
         "http://192.168.1.20:8000/v1",
         "http://172.16.5.5/v1",
         "http://172.31.255.255/v1",
-        "127.0.0.1:9",
-        "localhost",
-        "[::1]",
     ],
 )
 def test_is_local_endpoint(url: str) -> None:
@@ -484,6 +575,12 @@ def test_is_local_endpoint(url: str) -> None:
         "http://example.com",
         "http://localhost.example.com/v1",
         "",
+        "file://localhost/etc/passwd",
+        "file://127.0.0.1/etc/passwd",
+        "ftp://127.0.0.1/drop",
+        "127.0.0.1:9",
+        "localhost",
+        "[::1]",
     ],
 )
 def test_is_not_local_endpoint(url: str) -> None:
