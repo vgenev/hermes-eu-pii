@@ -9,7 +9,7 @@ import time
 import pytest
 
 from eu_pii import tier1
-from eu_pii.types import PLACEHOLDER_RE
+from eu_pii.vocab import PLACEHOLDER_RE
 
 _CLASSES = {
     "AUTH_SECRET",

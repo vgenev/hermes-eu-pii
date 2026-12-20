@@ -26,7 +26,7 @@ from eu_pii.gate import (
     route_local_chat,
 )
 from eu_pii.onnx_ner import ModelTimeoutError, ModelVerificationError, OnnxNerDetector
-from eu_pii.types import Action, DetectedSpan
+from eu_pii.vocab import Action, DetectedSpan
 
 # Same code points as docs/STEP1-VERIFICATION.md and tests/test_onnx_ner.py.
 ART9 = (

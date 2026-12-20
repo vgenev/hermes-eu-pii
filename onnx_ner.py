@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .types import DetectedSpan
+from .vocab import DetectedSpan
 
 __all__ = [
     "PinnedModel",
@@ -552,7 +552,7 @@ class OnnxNerDetector:
     * ``__init__`` only stores configuration; the ``onnxruntime.InferenceSession`` is built on
       the first :meth:`warm` / :meth:`detect` call behind a ``threading.Lock`` (one session
       per process; ``session.run()`` is thread-safe and lock-free).
-    * :meth:`detect` returns Tier-2 :class:`~eu_pii.types.DetectedSpan` items with character
+    * :meth:`detect` returns Tier-2 :class:`~eu_pii.vocab.DetectedSpan` items with character
       offsets into the exact ``str`` that was passed in. Confidence thresholds are the gate's
       job, not the detector's.
     * Tokenisation: ``tokenizers.Tokenizer`` with truncation / ``max_tokens`` and ``stride``

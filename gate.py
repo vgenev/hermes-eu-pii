@@ -23,7 +23,7 @@ import yaml
 
 from .onnx_ner import ModelTimeoutError, ModelVerificationError
 from .tier1 import find_spans
-from .types import PLACEHOLDER_RE, Action, DetectedSpan
+from .vocab import PLACEHOLDER_RE, Action, DetectedSpan
 
 __all__ = [
     "PolicyError",

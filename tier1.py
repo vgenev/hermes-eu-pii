@@ -19,7 +19,7 @@ import json
 import re
 from datetime import date
 
-from .types import DetectedSpan, PLACEHOLDER_RE
+from .vocab import DetectedSpan, PLACEHOLDER_RE
 
 __all__ = ["find_spans", "is_valid_egn", "is_valid_iban", "luhn_valid"]
 
