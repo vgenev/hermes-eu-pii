@@ -4,6 +4,9 @@
  *
  * TabsContent is not exported by this app's SDK, so the active tab body is
  * rendered next to Tabs / TabsList / TabsTrigger.
+ *
+ * Settings is the first tab. Fields come from GET /settings (`defs`, otherwise
+ * the types of `current`). Each Save posts one {key, value} to POST /settings.
  */
 import {
   ROUTES_AREA,
@@ -65,6 +68,35 @@ const PAGE = {
   boxSizing: 'border-box',
   color: 'var(--ui-text-primary)',
   overflow: 'auto'
+}
+
+const INPUT = {
+  width: '100%',
+  boxSizing: 'border-box',
+  padding: '0.4rem 0.55rem',
+  border: '1px solid var(--ui-stroke-secondary)',
+  borderRadius: '6px',
+  background: 'transparent',
+  color: 'var(--ui-text-primary)',
+  font: 'inherit',
+  fontSize: '13px'
+}
+
+const AREA = {
+  ...INPUT,
+  minHeight: '5.5rem',
+  resize: 'vertical',
+  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace'
+}
+
+const HINT = { margin: 0, color: 'var(--ui-text-secondary)', fontSize: '12px' }
+
+const CARD = {
+  display: 'grid',
+  gap: '0.4rem',
+  padding: '0.75rem 0.85rem',
+  border: '1px solid var(--ui-stroke-secondary)',
+  borderRadius: '8px'
 }
 
 let rest = null
@@ -471,6 +503,268 @@ function ToolsTab() {
   })
 }
 
+function kindName(raw) {
+  const name = String(raw || '').toLowerCase()
+  if (name === 'boolean' || name === 'bool') return 'boolean'
+  if (name === 'integer' || name === 'int' || name === 'number') return 'integer'
+  if (name === 'list' || name === 'array') return 'list'
+  if (name === 'dict' || name === 'object' || name === 'mapping') return 'dict'
+  if (name === 'string' || name === 'str') return 'string'
+  return ''
+}
+
+function kindFromValue(value) {
+  if (typeof value === 'boolean') return 'boolean'
+  if (typeof value === 'number' && Number.isFinite(value) && Math.floor(value) === value) return 'integer'
+  if (Array.isArray(value)) return 'list'
+  if (value && typeof value === 'object') return 'dict'
+  return 'string'
+}
+
+function settingsFields(data) {
+  const payload = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+  const current = payload.current && typeof payload.current === 'object' && !Array.isArray(payload.current)
+    ? payload.current
+    : {}
+  const defs = Array.isArray(payload.defs) ? payload.defs : []
+  const usable = defs.filter((spec) => spec && typeof spec.key === 'string' && spec.key)
+  if (usable.length) {
+    return usable.map((spec) => {
+      const value = Object.prototype.hasOwnProperty.call(current, spec.key) ? current[spec.key] : spec.default
+      return {
+        key: spec.key,
+        kind: kindName(spec.type) || kindFromValue(value),
+        description: typeof spec.description === 'string' ? spec.description : '',
+        value: value
+      }
+    })
+  }
+  return Object.keys(current).map((key) => ({
+    key: key,
+    kind: kindFromValue(current[key]),
+    description: '',
+    value: current[key]
+  }))
+}
+
+function encodeList(value) {
+  if (!Array.isArray(value)) return ''
+  const complex = value.some((item) => {
+    if (typeof item !== 'string') return true
+    return item.indexOf('\n') !== -1 || item.indexOf(',') !== -1
+  })
+  if (complex) return JSON.stringify(value)
+  return value.join('\n')
+}
+
+function encodeDict(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return '{}'
+  return JSON.stringify(value, null, 2)
+}
+
+function encodeDraft(kind, value) {
+  if (kind === 'boolean') return value === true
+  if (kind === 'integer') return value === undefined || value === null ? '' : String(value)
+  if (kind === 'list') return encodeList(value)
+  if (kind === 'dict') return encodeDict(value)
+  if (value === undefined || value === null) return ''
+  return String(value)
+}
+
+function decodeDraft(kind, raw) {
+  if (kind === 'boolean') return raw === true
+  if (kind === 'integer') {
+    const text = String(raw).trim()
+    if (!/^[-]?[0-9]+$/.test(text)) throw new Error('Enter an integer')
+    return Number(text)
+  }
+  if (kind === 'list') {
+    const source = String(raw)
+    const trimmed = source.trim()
+    if (!trimmed) return []
+    if (trimmed.charAt(0) === '[') {
+      let parsed
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch (ignored) {
+        throw new Error('Enter JSON')
+      }
+      if (!Array.isArray(parsed)) throw new Error('Enter JSON')
+      return parsed
+    }
+    const items = []
+    source.split(/\n|,/).forEach((part) => {
+      const item = part.trim()
+      if (item) items.push(item)
+    })
+    return items
+  }
+  if (kind === 'dict') {
+    let parsed
+    try {
+      parsed = JSON.parse(String(raw))
+    } catch (ignored) {
+      throw new Error('Enter JSON')
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Enter JSON')
+    return parsed
+  }
+  return String(raw)
+}
+
+function saveProblem(saved) {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return ''
+  if (typeof saved.error === 'string' && saved.error) return saved.error
+  if (saved.ok === false) return 'Not saved'
+  return ''
+}
+
+function settingControl(field, raw, onChange, disabled) {
+  if (field.kind === 'boolean') {
+    return jsx(Switch, {
+      checked: raw === true,
+      disabled: disabled,
+      onCheckedChange: (next) => onChange(!!next),
+      'aria-label': field.key
+    })
+  }
+  if (field.kind === 'list' || field.kind === 'dict') {
+    return jsx('textarea', {
+      value: String(raw),
+      disabled: disabled,
+      spellCheck: false,
+      placeholder: field.kind === 'dict' ? '{}' : 'one per line, or comma-separated',
+      onChange: (event) => onChange(event.target.value),
+      style: AREA,
+      'aria-label': field.key
+    })
+  }
+  return jsx('input', {
+    type: field.kind === 'integer' ? 'number' : 'text',
+    step: field.kind === 'integer' ? '1' : undefined,
+    inputMode: field.kind === 'integer' ? 'numeric' : undefined,
+    value: String(raw),
+    disabled: disabled,
+    onChange: (event) => onChange(event.target.value),
+    style: INPUT,
+    'aria-label': field.key
+  })
+}
+
+function SettingsTab() {
+  const [drafts, setDrafts] = useState({})
+  const [notes, setNotes] = useState({})
+  const query = useQuery({
+    queryKey: ['eu-pii', 'settings'],
+    queryFn: () => api('/settings')
+  })
+  const save = useMutation({
+    mutationFn: (vars) => api('/settings', { method: 'POST', body: { key: vars.key, value: vars.value } })
+  })
+
+  function shown(field) {
+    if (Object.prototype.hasOwnProperty.call(drafts, field.key)) return drafts[field.key]
+    return encodeDraft(field.kind, field.value)
+  }
+
+  function edit(key, next) {
+    setDrafts((prev) => ({ ...prev, [key]: next }))
+    setNotes((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, key)) return prev
+      const copy = { ...prev }
+      delete copy[key]
+      return copy
+    })
+  }
+
+  async function commit(field) {
+    let value
+    try {
+      value = decodeDraft(field.kind, shown(field))
+    } catch (error) {
+      const text = error && error.message ? error.message : 'Not saved'
+      setNotes((prev) => ({ ...prev, [field.key]: { bad: true, text: text } }))
+      return
+    }
+    try {
+      const saved = await save.mutateAsync({ key: field.key, value: value })
+      const problem = saveProblem(saved)
+      if (problem) {
+        setNotes((prev) => ({ ...prev, [field.key]: { bad: true, text: problem } }))
+        return
+      }
+      const current = saved && saved.current && typeof saved.current === 'object' && !Array.isArray(saved.current)
+        ? saved.current
+        : null
+      if (current && Object.prototype.hasOwnProperty.call(current, field.key)) {
+        const next = encodeDraft(field.kind, current[field.key])
+        setDrafts((prev) => ({ ...prev, [field.key]: next }))
+      }
+      setNotes((prev) => ({ ...prev, [field.key]: { bad: false, text: 'Saved' } }))
+      queryClient.invalidateQueries({ queryKey: ['eu-pii', 'settings'] })
+      queryClient.invalidateQueries({ queryKey: ['eu-pii', 'status'] })
+    } catch (error) {
+      setNotes((prev) => ({ ...prev, [field.key]: { bad: true, text: failText(error) } }))
+    }
+  }
+
+  const data = query.data
+  if (query.isLoading) return jsx(Loading, {})
+  if (query.isError && !data) return jsx(Failed, { title: 'Settings unavailable', error: query.error })
+  if (data && typeof data.error === 'string' && data.error && !data.current && !data.defs) {
+    return jsx(ErrorState, { title: 'Settings unavailable', description: data.error })
+  }
+  const fields = settingsFields(data)
+  if (!fields.length) {
+    return jsx(EmptyState, {
+      title: 'No settings',
+      description: 'The backend returned no settings to edit.'
+    })
+  }
+  return jsxs('div', {
+    style: { display: 'grid', gap: '0.6rem' },
+    children: [
+      data && data.config_path ? jsx('p', { style: HINT, children: String(data.config_path) }) : null,
+      fields.map((field) => {
+        const raw = shown(field)
+        const note = notes[field.key]
+        const control = settingControl(field, raw, (next) => edit(field.key, next), save.isPending)
+        const label = jsx('span', { style: { fontWeight: 600, fontSize: '13px' }, children: field.key })
+        return jsxs('section', {
+          key: field.key,
+          style: CARD,
+          children: [
+            field.kind === 'boolean' ? jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' },
+              children: [label, control]
+            }) : jsxs('div', {
+              style: { display: 'grid', gap: '0.35rem' },
+              children: [label, control]
+            }),
+            field.description ? jsx('p', { style: HINT, children: field.description }) : null,
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: '0.6rem' },
+              children: [
+                jsx(Button, {
+                  type: 'button',
+                  variant: 'outline',
+                  disabled: save.isPending,
+                  onClick: () => { commit(field) },
+                  children: 'Save'
+                }),
+                note ? jsx('span', {
+                  style: { fontSize: '12px', color: note.bad ? 'var(--ui-red)' : 'var(--ui-green)' },
+                  children: note.text
+                }) : null
+              ]
+            })
+          ]
+        })
+      })
+    ]
+  })
+}
+
 function statusItems(data) {
   return [
     ['Model', data.model_ok ? 'ok' : 'not ready'],
@@ -517,6 +811,7 @@ function EuPiiPage({ ctx }) {
         children: [
           jsxs(TabsList, {
             children: [
+              jsx(TabsTrigger, { value: 'settings', children: 'Settings' }),
               jsx(TabsTrigger, { value: 'receipts', children: 'Receipts' }),
               jsx(TabsTrigger, { value: 'vault', children: 'Vault' }),
               jsx(TabsTrigger, { value: 'tools', children: 'Tools' })
@@ -524,6 +819,7 @@ function EuPiiPage({ ctx }) {
           })
         ]
       }),
+      tab === 'settings' ? jsx(SettingsTab, {}) : null,
       tab === 'receipts' ? jsx(ReceiptsTab, {}) : null,
       tab === 'vault' ? jsx(VaultTab, {}) : null,
       tab === 'tools' ? jsx(ToolsTab, {}) : null
