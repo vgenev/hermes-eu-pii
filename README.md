@@ -172,7 +172,7 @@ Point Hermes `auxiliary` and `compression` routes at the same local endpoint if 
 
 ## Local UI
 
-In Hermes Desktop the plugin also ships a native page: `desktop/plugin.js` registers the `/eu-pii` page in the sidebar ("EU PII", codicon `shield`) and is backed by `dashboard/plugin_api.py` (`/api/plugins/eu-pii/*`) calling `panel.py`. It has the same Receipts / Vault / Tools tabs with SDK components; settings stay in the app's own plugin settings page (rendered from `config_schema`).
+In Hermes Desktop the plugin also ships a native page: `desktop/plugin.js` registers the `/eu-pii` page in the sidebar ("EU PII", codicon `shield`) and is backed by `dashboard/plugin_api.py` (`/api/plugins/eu-pii/*`) calling `panel.py`. The `/eu-pii` page now has its own **Settings** tab (Receipts / Vault / Tools / Settings). Settings still save through the same `config set` path (`hermes config set plugins.entries.eu-pii.settings.<key> <value>`).
 
 For every other surface (CLI-only, WebUI, headless) `hermes eu-pii ui` is a stdlib `http.server` bound to `127.0.0.1` for the life of that process. It does not listen on other interfaces. `--port N` pins the port; omit it and the command prints the port it bound. The URL includes a token minted for that run. Requests without the token are rejected.
 
