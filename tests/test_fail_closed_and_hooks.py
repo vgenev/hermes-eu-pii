@@ -27,7 +27,20 @@ CLEAN = "The weather in Lisbon is mild today."
 EGN_QUERY = "мой ЕГН е 8001010008"
 SECRET = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
 RAW_IBAN = "BG80BNBG96611020345678"
-_HERMES_PAYLOAD = Path("<HERMES_PAYLOAD>")
+def _payload_root() -> Path | None:
+    """Hermes payload root (env HERMES_PAYLOAD, macOS app bundle, or $HERMES_HOME/hermes-agent)."""
+    env = os.environ.get("HERMES_PAYLOAD", "").strip()
+    candidates = [Path(env)] if env else []
+    candidates += [
+        Path("<HERMES_PAYLOAD>"),
+        Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "hermes-agent",
+    ]
+    for cand in candidates:
+        if (cand / "hermes-agent" / "hermes_cli" / "plugin_host_wire.py").is_file():
+            return cand
+        if (cand / "hermes_cli" / "plugin_host_wire.py").is_file():
+            return cand.parent
+    return None
 _FAIL_CLOSED = {
     "missing_model": "eu_pii.model_missing.fail_closed",
     "checksum": "eu_pii.model_checksum_mismatch.fail_closed",
@@ -409,12 +422,18 @@ def test_block_receipt_has_secret_rule_and_no_raw_secret(boot, monkeypatch: pyte
 
 
 def _hermes_python() -> Path | None:
-    found = sorted(_HERMES_PAYLOAD.glob("tools/python-*/bin/python3"))
+    root = _payload_root()
+    if root is None:
+        return None
+    found = sorted(root.glob("tools/python-*/bin/python3"))
     return found[-1] if found else None
 
 
 def _plugin_host_wire() -> Any | None:
-    path = _HERMES_PAYLOAD / "hermes-agent" / "hermes_cli" / "plugin_host_wire.py"
+    root = _payload_root()
+    if root is None:
+        return None
+    path = root / "hermes-agent" / "hermes_cli" / "plugin_host_wire.py"
     if not path.is_file():
         return None
     spec = importlib.util.spec_from_file_location("eu_pii_plugin_host_wire", path)
@@ -449,9 +468,13 @@ def _assert_wire_transports(
     blob.write_text(json.dumps(payload), encoding="utf-8")
     script = tmp_path / "validate_responses.py"
     script.write_text(_TRANSPORT_VALIDATOR, encoding="utf-8")
-    site = _HERMES_PAYLOAD / "venv" / "lib" / "python3.14" / "site-packages"
+    root = _payload_root()
+    assert root is not None
+    sites = sorted(root.glob("venv/lib/python*/site-packages")) or sorted(
+        root.glob("hermes-agent/.venv/lib/python*/site-packages")
+    )
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join((str(_HERMES_PAYLOAD / "hermes-agent"), str(site)))
+    env["PYTHONPATH"] = os.pathsep.join([str(root / "hermes-agent"), *[str(p) for p in sites]])
     proc = subprocess.run(
         [str(python), str(script), str(blob)],
         env=env,
