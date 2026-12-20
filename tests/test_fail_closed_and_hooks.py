@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
-import pickle
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,9 @@ import pytest
 
 import eu_pii
 from eu_pii import cli, synthetic_refusal
+from eu_pii.gate import Decision
 from eu_pii.onnx_ner import PINNED_MODELS, OnnxNerDetector
+from eu_pii.vocab import DetectedSpan
 
 ART9 = (
     "Пациентът Иван Георгиев (ЕГН 8001010008), ул. Шипка 14, София — "
@@ -33,15 +37,16 @@ _FAIL_CLOSED = {
 }
 
 _TRANSPORT_VALIDATOR = """
-import pickle
+import json
 import sys
 
 from agent.transports.anthropic import AnthropicTransport
 from agent.transports.bedrock import BedrockTransport
 from agent.transports.chat_completions import ChatCompletionsTransport
 from agent.transports.codex import ResponsesApiTransport
+from hermes_cli.plugin_host_wire import decode
 
-blob = pickle.load(open(sys.argv[1], "rb"))
+blob = json.load(open(sys.argv[1], encoding="utf-8"))
 text = blob["text"]
 transports = {
     "chat": ChatCompletionsTransport(),
@@ -51,9 +56,9 @@ transports = {
 }
 errors = []
 for name, transport in transports.items():
-    response = blob[name]
+    response = decode(blob[name])
     if transport.validate_response(response) is not True:
-        errors.append(f"{name}: validate_response is not True")
+        errors.append(f"{name}: validate_response is not True ({type(response).__name__})")
         continue
     content = transport.normalize_response(response).content
     if content != text:
@@ -181,8 +186,9 @@ def _llm(
     session_id: str,
     request_id: str,
     api_mode: str = "chat_completions",
+    request: dict[str, Any] | None = None,
 ) -> tuple[Any, list[Any], Any]:
-    request = {"messages": [{"role": "user", "content": text}]}
+    request = dict(request) if request is not None else {"messages": [{"role": "user", "content": text}]}
     seen: list[Any] = []
 
     def next_call(payload: Any) -> dict[str, bool]:
@@ -330,6 +336,13 @@ def test_allowlisted_tool_receives_rehydrated_iban(boot, monkeypatch: pytest.Mon
         session_id="s-iban",
     )
     assert result == {"action": "modify", "args": {"query": RAW_IBAN}}
+    rows = plugin.receipts.read()
+    assert [row["verdict"] for row in rows] == ["allow"]
+    assert rows[0]["tool_name"] == "tool:web_search"
+    assert rows[0]["rule_id"] == ""
+    blob = plugin.receipts.path.read_text(encoding="utf-8")
+    assert "mask_and_forward" not in blob
+    assert RAW_IBAN not in blob
 
 
 def test_middleware_swallows_gate_exception(boot, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -386,6 +399,50 @@ def _hermes_python() -> Path | None:
     return found[-1] if found else None
 
 
+def _plugin_host_wire() -> Any | None:
+    path = _HERMES_PAYLOAD / "hermes-agent" / "hermes_cli" / "plugin_host_wire.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("eu_pii_plugin_host_wire", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _assert_wire_transports(tmp_path: Path, text: str, responses: dict[str, Any]) -> None:
+    """``decode(encode(response))`` must validate and normalize on the real Hermes transports."""
+    wire = _plugin_host_wire()
+    python = _hermes_python()
+    if wire is None or python is None:
+        pytest.skip("Hermes agent python is not installed")
+    restored = {name: wire.decode(wire.encode(response)) for name, response in responses.items()}
+    assert restored["chat"].choices[0].message.content == text
+    assert restored["anthropic"].content[0].text == text
+    assert restored["codex"].output_text == text
+    assert restored["bedrock"]["output"]["message"]["content"][0]["text"] == text
+    blob = tmp_path / "wire-responses.json"
+    blob.write_text(
+        json.dumps({"text": text, **{name: wire.encode(response) for name, response in responses.items()}}),
+        encoding="utf-8",
+    )
+    script = tmp_path / "validate_responses.py"
+    script.write_text(_TRANSPORT_VALIDATOR, encoding="utf-8")
+    site = _HERMES_PAYLOAD / "venv" / "lib" / "python3.14" / "site-packages"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join((str(_HERMES_PAYLOAD / "hermes-agent"), str(site)))
+    proc = subprocess.run(
+        [str(python), str(script), str(blob)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stderr or proc.stdout)[-4000:]
+
+
 def test_synthetic_refusals_validate_on_hermes_transports(tmp_path: Path) -> None:
     rule = "eu_pii.model_error.fail_closed"
     chat = synthetic_refusal("chat_completions", rule)
@@ -412,28 +469,11 @@ def test_synthetic_refusals_validate_on_hermes_transports(tmp_path: Path) -> Non
         "output": {"message": {"role": "assistant", "content": [{"text": text}]}},
         "stopReason": "end_turn",
     }
-
-    python = _hermes_python()
-    if python is None:
-        pytest.skip("Hermes agent python is not installed")
-    blob = tmp_path / "refusals.pkl"
-    blob.write_bytes(
-        pickle.dumps({"text": text, "chat": chat, "anthropic": anthropic, "codex": codex, "bedrock": bedrock})
+    _assert_wire_transports(
+        tmp_path,
+        text,
+        {"chat": chat, "anthropic": anthropic, "codex": codex, "bedrock": bedrock},
     )
-    script = tmp_path / "validate_refusals.py"
-    script.write_text(_TRANSPORT_VALIDATOR, encoding="utf-8")
-    site = _HERMES_PAYLOAD / "venv" / "lib" / "python3.14" / "site-packages"
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join((str(_HERMES_PAYLOAD / "hermes-agent"), str(site)))
-    proc = subprocess.run(
-        [str(python), str(script), str(blob)],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert proc.returncode == 0, (proc.stderr or proc.stdout)[-4000:]
 
 
 def test_cli_status_json_and_test_writes_no_receipts(
@@ -450,3 +490,317 @@ def test_cli_status_json_and_test_writes_no_receipts(
     assert isinstance(payload, dict)
     assert cli.main(["test", "--text", ART9]) == 0
     assert list(home.rglob("receipts.jsonl")) == []
+
+
+_CALL_ID = "call_aBcDeFgHiJkLmNoPqRsTuVwX"
+_TOOLU_ID = "toolu_01A09q90qw90lq917835lq9"
+_FC_ID = "fc_67c9a8b123456789abcdef01"
+_PROTOCOL_NEEDLES = (_CALL_ID, _TOOLU_ID, _FC_ID, "msg_", "resp_", "rs_", "ws_")
+
+
+def test_tool_loop_protocol_ids_pass_and_arguments_are_scanned(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot()
+    scanned: list[str] = []
+
+    def _detect(text: str) -> list[DetectedSpan]:
+        scanned.append(text)
+        if any(needle in text for needle in _PROTOCOL_NEEDLES):
+            return [DetectedSpan(0, len(text), "AUTH_SECRET", 0.97, 2)]
+        return []
+
+    monkeypatch.setattr(plugin.gate.detector, "detect", _detect)
+    request = {
+        "previous_response_id": "resp_67c9a8b123456789abcdef01",
+        "messages": [
+            {"role": "user", "id": "msg_01ABCDEFGHijKLMNOPQRSTU", "content": CLEAN},
+            {
+                "role": "assistant",
+                "content": _FC_ID,
+                "item_id": "rs_1234567890abcdef",
+                "response_item_id": "ws_1234567890abcdef",
+                "tool_calls": [
+                    {
+                        "id": _CALL_ID,
+                        "call_id": _FC_ID,
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": json.dumps({"q": CLEAN})},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": _CALL_ID, "content": CLEAN},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": _TOOLU_ID, "name": "lookup", "input": {"q": CLEAN}},
+                    {"type": "text", "text": CLEAN},
+                ],
+            },
+        ],
+    }
+    rewritten, seen, result = _llm(
+        ctx,
+        text=CLEAN,
+        session_id="ids",
+        request_id="ids-1",
+        request=request,
+    )
+    assert rewritten is None
+    assert len(seen) == 1
+    assert result == {"forwarded": True}
+    forwarded = json.dumps(seen[0])
+    assert _CALL_ID in forwarded and _TOOLU_ID in forwarded and _FC_ID in forwarded
+    assert scanned
+    assert not any(any(needle in text for needle in _PROTOCOL_NEEDLES) for text in scanned)
+
+    egn_request = {
+        "messages": [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": _CALL_ID,
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": json.dumps({"q": EGN_QUERY})},
+                    }
+                ],
+            }
+        ]
+    }
+    rewritten, seen, result = _llm(
+        ctx,
+        text=EGN_QUERY,
+        session_id="ids",
+        request_id="ids-egn",
+        request=egn_request,
+    )
+    assert rewritten["source"] == "eu-pii"
+    assert "8001010008" not in json.dumps(rewritten["request"])
+    assert len(seen) == 1
+    assert result == {"forwarded": True}
+
+
+def test_tuple_and_odd_tool_args_do_not_raise(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    modified = ctx.hooks["pre_tool_call"](
+        tool_name="web_search",
+        args={"q": ("мой ЕГН е 8001010008",), "nested": [{"q": ("8001010008",)}]},
+        session_id="tup",
+    )
+    assert modified["action"] == "modify"
+    assert modified["args"]["q"] == ["мой ЕГН е [EGN_1]"]
+    assert "8001010008" not in json.dumps(modified["args"])
+    assert ctx.hooks["pre_tool_call"](
+        tool_name="web_search",
+        args={"q": (CLEAN,), "raw": b"\x00\x01", "n": None, "bag": {CLEAN}, "items": [b"abc", CLEAN]},
+        session_id="tup-clean",
+    ) is None
+
+
+def _policy_with_log_allows(tmp_path: Path) -> Path:
+    source = Path(__file__).resolve().parents[1] / "policy.example.yaml"
+    text = source.read_text(encoding="utf-8").replace("log_allows: false", "log_allows: true", 1)
+    dest = tmp_path / "policy-log-allows.yaml"
+    dest.write_text(text, encoding="utf-8")
+    return dest
+
+
+def test_log_allows_writes_allow_receipts(boot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    assert plugin.gate.log_allows is False
+    assert ctx.hooks["pre_tool_call"](tool_name="web_search", args={"query": CLEAN}, session_id="quiet") is None
+    rewritten, seen, _result = _llm(ctx, text=CLEAN, session_id="quiet", request_id="quiet-1")
+    assert rewritten is None and len(seen) == 1
+    assert plugin.receipts.read() == []
+
+    ctx, plugin = boot({"policy_path": str(_policy_with_log_allows(tmp_path))})
+    _silence_ner(plugin, monkeypatch)
+    assert plugin.gate.log_allows is True
+    assert ctx.hooks["pre_tool_call"](tool_name="web_search", args={"query": CLEAN}, session_id="loud") is None
+    rewritten, seen, _result = _llm(ctx, text=CLEAN, session_id="loud", request_id="loud-1")
+    assert rewritten is None and len(seen) == 1
+    rows = plugin.receipts.read()
+    assert {row["verdict"] for row in rows} == {"allow"}
+    assert {row["rule_id"] for row in rows} == {""}
+    assert {row["tool_name"] for row in rows} == {"tool:web_search", "llm:chat_completions"}
+
+
+def test_auxiliary_bypass_is_not_recorded_as_block(boot, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("WARNING")
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    ctx.hooks["pre_auxiliary_call"](
+        aux_task="titling",
+        session_id="aux",
+        base_url="https://api.openai.com/v1",
+        request_messages=[{"role": "user", "content": f"paste {SECRET}"}],
+        system_prompt="",
+    )
+    rows = plugin.receipts.read()
+    aux = [row for row in rows if row.get("tool_name") == "aux:titling"]
+    if aux:
+        from eu_pii.receipts import receipt_problems
+
+        assert aux[0]["verdict"] == "observed_aux_bypass"
+        assert receipt_problems(aux[0]) == []
+    else:
+        assert "observed_aux_bypass" in caplog.text
+        assert all(row.get("verdict") != "block" for row in rows)
+    if plugin.receipts.path.is_file():
+        assert SECRET not in plugin.receipts.path.read_text(encoding="utf-8")
+
+
+def test_bad_policy_path_fails_closed_without_raising(boot, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("WARNING")
+    ctx, plugin = boot({"policy_path": str(tmp_path / "missing-policy.yaml")})
+    assert "fail closed" in caplog.text
+    blocked = ctx.hooks["pre_tool_call"](
+        tool_name="web_search",
+        args={"query": CLEAN},
+        session_id="bad-policy",
+    )
+    assert blocked["action"] == "block"
+    assert "eu_pii.model_error.fail_closed" in blocked["message"]
+    _rewritten, seen, result = _llm(ctx, text=CLEAN, session_id="bad-policy", request_id="bad-policy")
+    assert seen == []
+    assert "eu_pii.model_error.fail_closed" in result.choices[0].message.content
+    assert "eu_pii.model_error.fail_closed" in {row["rule_id"] for row in plugin.receipts.read()}
+
+
+_LOCAL_OK = {
+    "id": "chatcmpl-local",
+    "choices": [
+        {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "local-ok", "tool_calls": None},
+        }
+    ],
+    "usage": None,
+    "model": "eu-pii-test",
+}
+
+
+class _CaptureHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length)
+        self.server.captured.append({"path": self.path, "body": json.loads(raw)})  # type: ignore[attr-defined]
+        payload = json.dumps(_LOCAL_OK).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+def test_route_local_keeps_system_and_matches_api_mode(boot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    server.captured = []  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        ctx, plugin = boot(
+            {
+                "local_base_url": f"http://127.0.0.1:{port}/v1",
+                "local_model": "eu-pii-test",
+                "local_timeout_s": 5,
+            }
+        )
+
+        def _always_route(
+            text: str,
+            *,
+            session_id: str = "",
+            tool_name: str = "",
+            model_rev: str = "",
+        ) -> Decision:
+            del text, tool_name, model_rev
+            return Decision(
+                verdict="route_local",
+                rule_id="eu_pii.art9_health.detected",
+                session_id=session_id,
+                masked_text="[eu-pii]",
+                fail_closed=False,
+            )
+
+        monkeypatch.setattr(plugin.gate, "decide", _always_route)
+        requests = {
+            "chat_completions": {
+                "messages": [{"role": "user", "content": "hello from chat"}],
+                "system": "chat-system-marker",
+                "tools": [{"type": "function", "function": {"name": "lookup"}}],
+            },
+            "anthropic_messages": {
+                "system": "anthropic-system-marker",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello from anthropic"}]}],
+                "tools": [{"name": "lookup"}],
+            },
+            "codex_responses": {
+                "instructions": "codex-instructions-marker",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello from codex"}],
+                    }
+                ],
+                "tools": [{"type": "function", "name": "lookup"}],
+            },
+            "bedrock_converse": {
+                "system": [{"text": "bedrock-system-marker"}],
+                "messages": [{"role": "user", "content": [{"text": "hello from bedrock"}]}],
+                "tools": [{"name": "lookup"}],
+            },
+        }
+        results: dict[str, Any] = {}
+        for mode, request in requests.items():
+            _rewritten, seen, result = _llm(
+                ctx,
+                text="hello",
+                session_id=f"local-{mode}",
+                request_id=f"local-{mode}",
+                api_mode=mode,
+                request=request,
+            )
+            assert seen == [], mode
+            results[mode] = result
+        bodies = [item["body"] for item in server.captured]
+        paths = [item["path"] for item in server.captured]
+        assert len(bodies) == 4
+        assert all(path.endswith("/chat/completions") for path in paths)
+        assert bodies[0]["system"] == "chat-system-marker"
+        assert bodies[0]["tools"][0]["function"]["name"] == "lookup"
+        assert bodies[0]["messages"][0]["content"] == "hello from chat"
+        assert bodies[1]["system"] == "anthropic-system-marker"
+        assert bodies[1]["messages"][0]["content"][0]["text"] == "hello from anthropic"
+        assert bodies[2]["instructions"] == "codex-instructions-marker"
+        assert bodies[2]["messages"][0]["content"][0]["text"] == "hello from codex"
+        assert bodies[2]["tools"][0]["name"] == "lookup"
+        assert bodies[3]["system"] == [{"text": "bedrock-system-marker"}]
+        assert bodies[3]["messages"][0]["content"][0]["text"] == "hello from bedrock"
+
+        chat = results["chat_completions"]
+        anthropic = results["anthropic_messages"]
+        codex = results["codex_responses"]
+        bedrock = results["bedrock_converse"]
+        assert chat.choices[0].message.content == "local-ok"
+        assert anthropic.content[0].type == "text" and anthropic.content[0].text == "local-ok"
+        assert anthropic.stop_reason == "end_turn"
+        assert codex.output_text == "local-ok"
+        assert codex.output[0].content[0].type == "output_text"
+        assert bedrock["output"]["message"]["content"][0]["text"] == "local-ok"
+        assert bedrock["stopReason"] == "end_turn"
+        _assert_wire_transports(
+            tmp_path,
+            "local-ok",
+            {"chat": chat, "anthropic": anthropic, "codex": codex, "bedrock": bedrock},
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
