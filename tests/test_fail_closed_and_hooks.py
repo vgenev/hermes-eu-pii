@@ -48,6 +48,7 @@ from hermes_cli.plugin_host_wire import decode
 
 blob = json.load(open(sys.argv[1], encoding="utf-8"))
 text = blob["text"]
+tool = blob.get("tool")
 transports = {
     "chat": ChatCompletionsTransport(),
     "anthropic": AnthropicTransport(),
@@ -60,9 +61,16 @@ for name, transport in transports.items():
     if transport.validate_response(response) is not True:
         errors.append(f"{name}: validate_response is not True ({type(response).__name__})")
         continue
-    content = transport.normalize_response(response).content
-    if content != text:
-        errors.append(f"{name}: content {content!r} != {text!r}")
+    normalized = transport.normalize_response(response)
+    if normalized.content != text:
+        errors.append(f"{name}: content {normalized.content!r} != {text!r}")
+    if not tool:
+        continue
+    calls = normalized.tool_calls or []
+    if not calls or calls[0].name != tool:
+        errors.append(f"{name}: tool_calls {calls!r}")
+    if name == "codex" and normalized.finish_reason != "tool_calls":
+        errors.append(f"{name}: finish_reason {normalized.finish_reason!r}")
 if errors:
     print("\\n".join(errors), file=sys.stderr)
     sys.exit(1)
@@ -411,7 +419,13 @@ def _plugin_host_wire() -> Any | None:
     return module
 
 
-def _assert_wire_transports(tmp_path: Path, text: str, responses: dict[str, Any]) -> None:
+def _assert_wire_transports(
+    tmp_path: Path,
+    text: str,
+    responses: dict[str, Any],
+    *,
+    tool: str | None = None,
+) -> None:
     """``decode(encode(response))`` must validate and normalize on the real Hermes transports."""
     wire = _plugin_host_wire()
     python = _hermes_python()
@@ -423,10 +437,10 @@ def _assert_wire_transports(tmp_path: Path, text: str, responses: dict[str, Any]
     assert restored["codex"].output_text == text
     assert restored["bedrock"]["output"]["message"]["content"][0]["text"] == text
     blob = tmp_path / "wire-responses.json"
-    blob.write_text(
-        json.dumps({"text": text, **{name: wire.encode(response) for name, response in responses.items()}}),
-        encoding="utf-8",
-    )
+    payload: dict[str, Any] = {"text": text, **{name: wire.encode(response) for name, response in responses.items()}}
+    if tool:
+        payload["tool"] = tool
+    blob.write_text(json.dumps(payload), encoding="utf-8")
     script = tmp_path / "validate_responses.py"
     script.write_text(_TRANSPORT_VALIDATOR, encoding="utf-8")
     site = _HERMES_PAYLOAD / "venv" / "lib" / "python3.14" / "site-packages"
@@ -515,7 +529,7 @@ def test_tool_loop_protocol_ids_pass_and_arguments_are_scanned(boot, monkeypatch
             {"role": "user", "id": "msg_01ABCDEFGHijKLMNOPQRSTU", "content": CLEAN},
             {
                 "role": "assistant",
-                "content": _FC_ID,
+                "content": CLEAN,
                 "item_id": "rs_1234567890abcdef",
                 "response_item_id": "ws_1234567890abcdef",
                 "tool_calls": [
@@ -674,7 +688,17 @@ _LOCAL_OK = {
         {
             "index": 0,
             "finish_reason": "stop",
-            "message": {"role": "assistant", "content": "local-ok", "tool_calls": None},
+            "message": {
+                "role": "assistant",
+                "content": "local-ok",
+                "tool_calls": [
+                    {
+                        "id": "call_local_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"q\":\"local\"}"},
+                    }
+                ],
+            },
         }
     ],
     "usage": None,
@@ -738,7 +762,20 @@ def test_route_local_keeps_system_and_matches_api_mode(boot, monkeypatch: pytest
             },
             "anthropic_messages": {
                 "system": "anthropic-system-marker",
-                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello from anthropic"}]}],
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "hello from anthropic"}]},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "using lookup"},
+                            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "a"}},
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "found"}],
+                    },
+                ],
                 "tools": [{"name": "lookup"}],
             },
             "codex_responses": {
@@ -748,14 +785,47 @@ def test_route_local_keeps_system_and_matches_api_mode(boot, monkeypatch: pytest
                         "type": "message",
                         "role": "user",
                         "content": [{"type": "input_text", "text": "hello from codex"}],
-                    }
+                    },
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{\"q\":\"a\"}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "found"},
                 ],
                 "tools": [{"type": "function", "name": "lookup"}],
             },
             "bedrock_converse": {
                 "system": [{"text": "bedrock-system-marker"}],
-                "messages": [{"role": "user", "content": [{"text": "hello from bedrock"}]}],
-                "tools": [{"name": "lookup"}],
+                "messages": [
+                    {"role": "user", "content": [{"text": "hello from bedrock"}]},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"text": "using lookup"},
+                            {"toolUse": {"toolUseId": "tu_1", "name": "lookup", "input": {"q": "a"}}},
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "toolResult": {
+                                    "toolUseId": "tu_1",
+                                    "content": [{"text": "found"}, {"json": {"ok": True}}],
+                                }
+                            }
+                        ],
+                    },
+                ],
+                "toolConfig": {
+                    "tools": [
+                        {
+                            "toolSpec": {
+                                "name": "lookup",
+                                "description": "Look up",
+                                "inputSchema": {"json": {"type": "object"}},
+                            }
+                        },
+                        {"cachePoint": {"type": "default"}},
+                    ]
+                },
             },
         }
         results: dict[str, Any] = {}
@@ -774,33 +844,250 @@ def test_route_local_keeps_system_and_matches_api_mode(boot, monkeypatch: pytest
         paths = [item["path"] for item in server.captured]
         assert len(bodies) == 4
         assert all(path.endswith("/chat/completions") for path in paths)
-        assert bodies[0]["system"] == "chat-system-marker"
-        assert bodies[0]["tools"][0]["function"]["name"] == "lookup"
-        assert bodies[0]["messages"][0]["content"] == "hello from chat"
-        assert bodies[1]["system"] == "anthropic-system-marker"
-        assert bodies[1]["messages"][0]["content"][0]["text"] == "hello from anthropic"
-        assert bodies[2]["instructions"] == "codex-instructions-marker"
-        assert bodies[2]["messages"][0]["content"][0]["text"] == "hello from codex"
-        assert bodies[2]["tools"][0]["name"] == "lookup"
-        assert bodies[3]["system"] == [{"text": "bedrock-system-marker"}]
-        assert bodies[3]["messages"][0]["content"][0]["text"] == "hello from bedrock"
+        for body, marker in zip(
+            bodies,
+            (
+                "chat-system-marker",
+                "anthropic-system-marker",
+                "codex-instructions-marker",
+                "bedrock-system-marker",
+            ),
+        ):
+            assert set(body) <= {"model", "stream", "messages", "tools"}
+            assert body["stream"] is False
+            assert body["messages"][0] == {"role": "system", "content": marker}
+            assert "system" not in body and "instructions" not in body
+        assert bodies[0]["messages"][1] == {"role": "user", "content": "hello from chat"}
+        assert bodies[0]["tools"] == [{"type": "function", "function": {"name": "lookup"}}]
+        anthropic_body = bodies[1]["messages"]
+        assert {"type": "text", "text": "hello from anthropic"} in anthropic_body[1]["content"]
+        assert anthropic_body[2]["tool_calls"][0]["function"]["name"] == "lookup"
+        assert anthropic_body[2]["tool_calls"][0]["id"] == "toolu_1"
+        assert anthropic_body[3] == {"role": "tool", "tool_call_id": "toolu_1", "content": "found"}
+        assert bodies[1]["tools"] == [{"type": "function", "function": {"name": "lookup"}}]
+        codex_body = bodies[2]["messages"]
+        assert {"type": "text", "text": "hello from codex"} in codex_body[1]["content"]
+        assert codex_body[2]["tool_calls"][0]["id"] == "call_1"
+        assert codex_body[2]["tool_calls"][0]["function"]["arguments"] == "{\"q\":\"a\"}"
+        assert codex_body[3] == {"role": "tool", "tool_call_id": "call_1", "content": "found"}
+        assert bodies[2]["tools"] == [{"type": "function", "function": {"name": "lookup"}}]
+        bedrock_body = bodies[3]["messages"]
+        assert {"type": "text", "text": "hello from bedrock"} in bedrock_body[1]["content"]
+        assert bedrock_body[2]["tool_calls"][0]["id"] == "tu_1"
+        assert bedrock_body[3]["role"] == "tool" and bedrock_body[3]["tool_call_id"] == "tu_1"
+        assert "found" in bedrock_body[3]["content"]
+        assert bodies[3]["tools"] == [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Look up",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ]
 
         chat = results["chat_completions"]
         anthropic = results["anthropic_messages"]
         codex = results["codex_responses"]
         bedrock = results["bedrock_converse"]
         assert chat.choices[0].message.content == "local-ok"
+        assert chat.choices[0].message.tool_calls[0].function.name == "lookup"
         assert anthropic.content[0].type == "text" and anthropic.content[0].text == "local-ok"
+        assert anthropic.content[1].type == "tool_use" and anthropic.content[1].name == "lookup"
         assert anthropic.stop_reason == "end_turn"
-        assert codex.output_text == "local-ok"
+        assert codex.status == "completed" and codex.output_text == "local-ok"
         assert codex.output[0].content[0].type == "output_text"
+        function_call = codex.output[1]
+        assert function_call.type == "function_call" and function_call.status == "completed"
+        assert function_call.call_id == "call_local_1" and function_call.name == "lookup"
+        assert function_call.arguments == "{\"q\":\"local\"}"
         assert bedrock["output"]["message"]["content"][0]["text"] == "local-ok"
+        assert bedrock["output"]["message"]["content"][1]["toolUse"]["name"] == "lookup"
         assert bedrock["stopReason"] == "end_turn"
         _assert_wire_transports(
             tmp_path,
             "local-ok",
             {"chat": chat, "anthropic": anthropic, "codex": codex, "bedrock": bedrock},
+            tool="lookup",
         )
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_provider_text_fields_are_scanned_and_id_shaped_user_text_is_not(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+
+    thinking = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": f"plan {SECRET}", "signature": "opaque-signature"},
+                    {"type": "text", "text": CLEAN},
+                ],
+            }
+        ]
+    }
+    _rewritten, seen, result = _llm(
+        ctx,
+        text=CLEAN,
+        session_id="think",
+        request_id="think",
+        api_mode="anthropic_messages",
+        request=thinking,
+    )
+    assert seen == []
+    assert "eu_pii.secret_key.detected" in result.content[0].text
+
+    for key in ("reasoning_content", "reasoning"):
+        _rewritten, seen, result = _llm(
+            ctx,
+            text=CLEAN,
+            session_id=f"reason-{key}",
+            request_id=f"reason-{key}",
+            request={"messages": [{"role": "assistant", "content": CLEAN, key: SECRET}]},
+        )
+        assert seen == [], key
+        assert "eu_pii.secret_key.detected" in result.choices[0].message.content
+
+    opaque = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": CLEAN,
+                        "signature": SECRET,
+                        "encrypted_content": SECRET,
+                    }
+                ],
+            }
+        ]
+    }
+    rewritten, seen, result = _llm(
+        ctx,
+        text=CLEAN,
+        session_id="opaque",
+        request_id="opaque",
+        api_mode="anthropic_messages",
+        request=opaque,
+    )
+    assert rewritten is None
+    assert len(seen) == 1
+    assert result == {"forwarded": True}
+
+    bedrock = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "toolResult": {
+                            "toolUseId": "tooluse_abc",
+                            "content": [
+                                {"json": {"patient": EGN_QUERY}},
+                                {"json": "8001010008"},
+                            ],
+                        }
+                    }
+                ],
+            }
+        ]
+    }
+    rewritten, seen, result = _llm(
+        ctx,
+        text=EGN_QUERY,
+        session_id="bedrock-json",
+        request_id="bedrock-json",
+        api_mode="bedrock_converse",
+        request=bedrock,
+    )
+    blob = json.dumps(rewritten["request"], ensure_ascii=False)
+    assert "8001010008" not in blob
+    assert "[EGN_1]" in blob
+    assert len(seen) == 1
+    assert result == {"forwarded": True}
+
+    for text in ("ws_8001010008", "call_ 8001010008"):
+        rewritten, seen, result = _llm(
+            ctx,
+            text=text,
+            session_id=f"user-{text.split()[0]}",
+            request_id=f"user-{text.split()[0]}",
+            request={"messages": [{"role": "user", "content": text}]},
+        )
+        blob = json.dumps(rewritten["request"], ensure_ascii=False)
+        assert "8001010008" not in blob, text
+        assert "[EGN_1]" in blob
+        assert len(seen) == 1
+        assert result == {"forwarded": True}
+
+
+def _llm_rows(plugin: Any) -> list[dict[str, Any]]:
+    return [row for row in plugin.receipts.read() if str(row.get("tool_name", "")).startswith("llm:")]
+
+
+def test_fail_mode_route_local_missing_model_uses_reachable_local(boot, tmp_path: Path) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    server.captured = []  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        ctx, plugin = boot(
+            {
+                "fail_mode": "route_local",
+                "local_base_url": f"http://127.0.0.1:{port}/v1",
+                "local_model": "eu-pii-test",
+                "local_timeout_s": 5,
+            }
+        )
+        assert plugin.gate.fail_mode == "route_local"
+        plugin.gate.detector.model_dir = tmp_path / "missing-model"
+        _rewritten, seen, result = _llm(
+            ctx,
+            text=EGN_QUERY,
+            session_id="route-up",
+            request_id="route-up",
+        )
+        assert seen == []
+        assert result.choices[0].message.content == "local-ok"
+        assert server.captured  # type: ignore[attr-defined]
+        posted = json.dumps(server.captured[0]["body"], ensure_ascii=False)  # type: ignore[attr-defined]
+        assert "8001010008" in posted
+        rows = _llm_rows(plugin)
+        assert len(rows) == 1
+        assert rows[0]["verdict"] == "route_local"
+        assert rows[0]["rule_id"] == "eu_pii.model_missing.fail_closed"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_fail_mode_route_local_missing_model_blocks_when_local_is_dead(boot, tmp_path: Path) -> None:
+    ctx, plugin = boot(
+        {
+            "fail_mode": "route_local",
+            "local_base_url": "http://127.0.0.1:9",
+            "local_model": "eu-pii-test",
+            "local_timeout_s": 2,
+        }
+    )
+    assert plugin.gate.fail_mode == "route_local"
+    plugin.gate.detector.model_dir = tmp_path / "missing-model"
+    _rewritten, seen, result = _llm(
+        ctx,
+        text=EGN_QUERY,
+        session_id="route-down",
+        request_id="route-down",
+    )
+    assert seen == []
+    assert "eu_pii.route_local_unavailable.fail_closed" in result.choices[0].message.content
+    rows = _llm_rows(plugin)
+    assert rows
+    assert {row["verdict"] for row in rows} == {"block"}
+    assert {row["rule_id"] for row in rows} == {"eu_pii.route_local_unavailable.fail_closed"}
