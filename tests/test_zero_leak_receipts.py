@@ -47,7 +47,7 @@ def test_canaries_do_not_leak(tmp_path: Path, caplog: pytest.LogCaptureFixture, 
     assert all(canary.encode("utf-8") in payload for canary in CANARIES)
 
     records = []
-    for verdict in ("allow", "mask_and_forward", "route_local", "block"):
+    for verdict in ("allow", "mask_and_forward", "route_local", "block", "observed_aux_bypass"):
         records.append(
             writer.write(
                 verdict=verdict,

@@ -478,17 +478,24 @@ def model_rev(preset: str = DEFAULT_PRESET) -> str:
 def model_dir(preset: str = DEFAULT_PRESET, *, base: Path | str | None = None) -> Path:
     """Directory that holds (or will hold) one pinned model's four files.
 
-    ``base`` resolution order:
-      1. the ``base`` argument
-      2. the ``$EU_PII_MODEL_BASE`` environment variable
-      3. ``<plugin data dir>/models`` where <plugin data dir> is
+    Resolution order:
+      1. the ``base`` argument — a parent directory; the path is ``<base>/<revision[:12]>``
+      2. ``$EU_PII_MODEL_DIR`` — the full model directory, used as given (no revision suffix).
+         An explicit ``base`` wins when both are set.
+      3. the ``$EU_PII_MODEL_BASE`` environment variable — a parent, same suffix as ``base``
+      4. ``<plugin data dir>/models`` where <plugin data dir> is
          ``plugins.plugin_storage.plugin_data_dir("eu-pii")`` when importable, else
          ``$HERMES_HOME/plugin-data/eu-pii`` (HERMES_HOME defaults to ``~/.hermes``)
 
-    The returned path is ``<base>/<revision[:12]>``.
+    Steps 3 and 4 return ``<parent>/<revision[:12]>``.
     """
     pinned = _pinned(preset)
-    return _resolve_base(base) / pinned.revision[:12]
+    if base is not None:
+        return Path(base) / pinned.revision[:12]
+    override = os.environ.get("EU_PII_MODEL_DIR")
+    if override:
+        return Path(override)
+    return _resolve_base(None) / pinned.revision[:12]
 
 
 def verify_model(preset: str = DEFAULT_PRESET, *, base: Path | str | None = None) -> dict[str, Any]:

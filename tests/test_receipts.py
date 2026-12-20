@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import hmac
 import importlib
@@ -16,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from eu_pii.cli import cmd_receipts
 from eu_pii.receipts import (
     RECEIPT_FIELDS,
     ReceiptSchemaError,
@@ -428,3 +430,44 @@ def test_default_data_dir_falls_back_to_hermes_home(tmp_path: Path, monkeypatch:
     expected = (tmp_path / "hermes" / "plugin-data" / "eu-pii" / "receipts.jsonl").resolve()
     assert writer.path == expected
     assert stat.S_IMODE(expected.parent.stat().st_mode) == 0o700
+
+
+def test_observed_aux_bypass_is_a_valid_verdict(tmp_path: Path) -> None:
+    writer = _writer(tmp_path)
+    record = _write(writer, verdict="observed_aux_bypass", entity_classes={"PERSON_NAME": 1})
+    assert record["verdict"] == "observed_aux_bypass"
+    assert receipt_problems(record) == []
+    assert writer.read(verdict="observed_aux_bypass") == [record]
+    assert writer.verify() == []
+
+
+def test_cli_verify_reports_malformed_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("eu_pii.receipts._default_data_dir", lambda: tmp_path)
+    writer = ReceiptWriter(tmp_path)
+    _write(writer, verdict="allow", entity_classes={})
+    secret = "sk-live-SENTINEL-do-not-print"
+    lines = writer.path.read_text(encoding="utf-8").splitlines()
+    lines.append("{not-json " + secret)
+    tampered = json.loads(lines[0])
+    tampered["verdict"] = secret
+    lines.append(json.dumps(tampered, ensure_ascii=False))
+    writer.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    code = cmd_receipts(argparse.Namespace(verify=True, tail=20, verdict=None, json=True))
+    assert code == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    blob = captured.out + captured.err
+    assert secret not in blob
+    assert payload["receipts"] == []
+    assert any(problem.startswith("line 2") for problem in payload["problems"])
+    assert any(problem.startswith("line 3:") and "verdict" in problem for problem in payload["problems"])
+
+    plain = cmd_receipts(argparse.Namespace(verify=True, tail=20, verdict=None, json=False))
+    assert plain == 1
+    again = capsys.readouterr()
+    assert secret not in again.out + again.err
+    assert "line 2" in again.err
+    assert "verdict" in again.err

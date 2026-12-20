@@ -41,7 +41,9 @@ RECEIPT_FIELDS: tuple[str, ...] = (
 )
 
 _ALLOWED_FIELDS = frozenset(RECEIPT_FIELDS)
-_VERDICTS = frozenset({"allow", "mask_and_forward", "route_local", "block"})
+_VERDICTS = frozenset(
+    {"allow", "mask_and_forward", "route_local", "block", "observed_aux_bypass"}
+)
 _STRING_FIELDS = (
     "ts",
     "receipt_id",
@@ -86,7 +88,8 @@ def receipt_problems(record: Mapping[str, Any]) -> list[str]:
     """Return the list of schema violations for one receipt record (``[]`` == valid).
 
     Rules: only :data:`RECEIPT_FIELDS` keys; ``entity_classes`` maps ``str -> int``
-    (counts only); ``verdict`` is one of ``allow | mask_and_forward | route_local | block``;
+    (counts only); ``verdict`` is one of
+    ``allow | mask_and_forward | route_local | block | observed_aux_bypass``;
     ``latency_ms`` is a finite number greater than or equal to zero; no value anywhere
     may be a non-scalar other than ``entity_classes``.
     """

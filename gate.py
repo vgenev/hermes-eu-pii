@@ -326,6 +326,25 @@ class SessionVault:
                 raise RuntimeError("session vault cannot store a session")
             return self._mint(session, placeholder_prefix, raw_text)
 
+    def scrub_token(self, session_id: str, placeholder_prefix: str) -> str:
+        """A ``[PREFIX_N]`` token that is not mapped to any raw value.
+
+        Block and ``route_local`` spans still need a placeholder-shaped token in
+        ``masked_text`` (the defensive scrub). The token is not stored, so
+        :meth:`rehydrate` leaves it unchanged and cannot restore the secret.
+        """
+        with self._lock:
+            session = self._get_session(session_id, time.monotonic(), create=True)
+            if session is None:
+                raise RuntimeError("session vault cannot store a session")
+            number = session.counters.get(placeholder_prefix, 0)
+            while True:
+                number += 1
+                token = f"[{placeholder_prefix}_{number}]"
+                if token not in session.reverse:
+                    session.counters[placeholder_prefix] = number
+                    return token
+
     def rehydrate(self, session_id: str, text: str) -> str:
         """Replace every known ``[CLASS_N]`` placeholder in ``text`` with its raw value."""
         with self._lock:
@@ -578,6 +597,12 @@ class PrivacyGate:
             return ""
         return rev if isinstance(rev, str) else ""
 
+    def _failure_verdict(self) -> str:
+        """``route_local`` only when the gate was configured that way; otherwise ``block``."""
+        if self.fail_mode == "route_local":
+            return "route_local"
+        return "block"
+
     def _fail_closed(
         self,
         rule_id: str,
@@ -587,7 +612,7 @@ class PrivacyGate:
         model_rev: str,
     ) -> Decision:
         return Decision(
-            verdict="block",
+            verdict=self._failure_verdict(),
             rule_id=rule_id,
             entity_classes={},
             spans=(),
@@ -632,11 +657,18 @@ class PrivacyGate:
             counts[span.entity_class] = counts.get(span.entity_class, 0) + 1
         masked = text
         for span in sorted(spans, key=lambda item: item.start, reverse=True):
-            if self.policy.action_for(span.entity_class) < Action.MASK_AND_FORWARD:
+            action = self.policy.action_for(span.entity_class)
+            if action < Action.MASK_AND_FORWARD:
                 continue
             raw = text[span.start : span.end]
             prefix = self.policy.rule_for(span.entity_class).placeholder
-            token = self.vault.get_or_mint(session_id, prefix, raw)
+            # Only mask_and_forward values are recoverable. Block and route_local
+            # still scrub to a placeholder so the raw span never leaves in the clear,
+            # but the token is not a vault key.
+            if action == Action.MASK_AND_FORWARD:
+                token = self.vault.get_or_mint(session_id, prefix, raw)
+            else:
+                token = self.vault.scrub_token(session_id, prefix)
             masked = masked[: span.start] + token + masked[span.end :]
         return Decision(
             verdict=verdict_action.verdict,
@@ -652,7 +684,7 @@ class PrivacyGate:
 
     def decide(
         self,
-        text: str,
+        text: Any,
         *,
         session_id: str = "",
         tool_name: str = "",
@@ -660,17 +692,34 @@ class PrivacyGate:
     ) -> Decision:
         """Evaluate plain text: verdict lattice, ``rule_id`` tie-break, masked text, vault mint.
 
-        Must never raise: any model/timeout/internal error becomes
-        ``Decision(verdict="block", rule_id="eu_pii.<reason>.fail_closed", fail_closed=True)``.
+        Empty text (and a non-``str`` that coerces to empty) is an allow and does not
+        touch the model. Must never raise: a missing model, checksum failure, timeout,
+        or any other error becomes
+        ``Decision(rule_id="eu_pii.<reason>.fail_closed", fail_closed=True)`` whose
+        ``verdict`` is ``"route_local"`` when this gate's ``fail_mode`` is
+        ``"route_local"`` and ``"block"`` otherwise.
         Rule-id mapping: ModelVerificationError(reason="missing") ->
         ``eu_pii.model_missing.fail_closed``; ModelVerificationError(reason="checksum") ->
         ``eu_pii.model_checksum_mismatch.fail_closed``; ModelTimeoutError ->
         ``eu_pii.model_timeout.fail_closed``; any other Exception ->
         ``eu_pii.model_error.fail_closed``. ``Decision.rule_id`` is ``""`` when the
-        verdict is ``"allow"``.
+        verdict is ``"allow"``. Only ``mask_and_forward`` spans are minted into the vault.
         """
         del tool_name  # receipt label; the hook layer records it, the decision does not
         started = time.perf_counter()
+        text = _coerce_text(text)
+        if text == "":
+            return Decision(
+                verdict="allow",
+                rule_id="",
+                entity_classes={},
+                spans=(),
+                masked_text="",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                session_id=session_id,
+                model_rev=self._model_rev(model_rev),
+                fail_closed=False,
+            )
         try:
             spans = self.scan(text)
             return self._from_spans(
@@ -751,9 +800,40 @@ def _ip_is_local(value: str) -> bool:
     return parsed in _LOOPBACK_V4 or any(parsed in network for network in _RFC1918)
 
 
+def _coerce_text(value: Any) -> str:
+    """Text to scan. ``None`` and empty bytes are empty; other values are decoded or ``str``'d."""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return bytes(value).decode("utf-8", errors="replace")
+    try:
+        rendered = str(value)
+    except Exception:
+        return ""
+    return rendered if isinstance(rendered, str) else ""
+
+
 def is_local_endpoint(base_url: str) -> bool:
-    """True when ``base_url`` points at loopback or an explicit RFC1918/private host literal."""
+    """True when ``base_url`` is http(s) and points at loopback or an RFC1918 host literal.
+
+    Any other scheme (``file:``, ``ftp:``, or none) is not local. A ``file://localhost``
+    path must not count as a loopback chat endpoint.
+    """
     if not isinstance(base_url, str):
+        return False
+    raw = base_url.strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
         return False
     host = _hostname(base_url)
     if host is None:
