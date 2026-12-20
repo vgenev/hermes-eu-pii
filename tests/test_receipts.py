@@ -239,7 +239,10 @@ def test_rotation_replaces_archive_and_starts_a_fresh_file(tmp_path: Path) -> No
     else:
         pytest.fail("receipts.jsonl.1 was not replaced")
 
-    assert not (tmp_path / "receipts.jsonl.2").exists()
+    shifted = tmp_path / "receipts.jsonl.2"
+    assert shifted.is_file()
+    assert shifted.read_text(encoding="utf-8") == first_archive
+    assert stat.S_IMODE(shifted.stat().st_mode) == 0o600
     assert stat.S_IMODE(archive.stat().st_mode) == 0o600
     assert stat.S_IMODE(writer.path.stat().st_mode) == 0o600
     assert [row["receipt_id"] for row in writer.read()] == [ids[-1]]
