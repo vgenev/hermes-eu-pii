@@ -10,7 +10,7 @@ description: "Local zero-egress EU PII and secret privacy gate (INT8 ONNX + dete
 requires_hermes: ">=0.22.0"
 repo: "https://github.com/vgenev/hermes-eu-pii"
 readme: true
-image: "https://raw.githubusercontent.com/vgenev/hermes-eu-pii/e84c7f8cb221425dd514c977d6ee4e8608521e4b/docs/cover.png"
+image: "https://raw.githubusercontent.com/vgenev/hermes-eu-pii/827d6cc608bf2abf11e2fa509af7a92f52bb7654/docs/cover.png"
 docs_url: "https://github.com/vgenev/hermes-eu-pii/blob/main/docs/EXAMPLES.md"
 # full 40-char SHA of the published repo; placeholder until the repo is pushed
 sha: "REPLACE_WITH_FULL_40_CHAR_SHA"
