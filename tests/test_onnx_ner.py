@@ -316,6 +316,72 @@ def test_first_long_detect_after_warm_meets_default_timeout(model_dir: Path, has
     assert isinstance(spans, list)
 
 
+def _text_with_n_windows(model_dir: Path, n_windows: int) -> str:
+    """Text that spans at least ``n_windows`` stride windows, last one shorter."""
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    tok.enable_truncation(max_length=512, stride=128)
+    text = ""
+    windows = 0
+    lengths = [0]
+    while windows < n_windows or max(lengths) == min(lengths):
+        text += SAMPLE + " "
+        assert text.count(SAMPLE) < 80
+        encoding = tok.encode(text)
+        parts = [encoding, *list(encoding.overflowing)]
+        windows = len(parts)
+        lengths = [len(part.ids) for part in parts]
+    return text
+
+
+def test_batched_windows_match_per_window(detector: OnnxNerDetector, model_dir: Path) -> None:
+    """A real mini-batch (one ``session.run``, padded) matches the per-window spans."""
+    from tokenizers import Tokenizer
+
+    text = _text_with_n_windows(model_dir, 3)
+    tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    tok.enable_truncation(max_length=512, stride=128)
+    encoding = tok.encode(text)
+    windows = [encoding, *list(encoding.overflowing)]
+    lengths = [len(window.ids) for window in windows]
+    assert 3 <= len(windows) <= 8
+    assert max(lengths) > min(lengths)
+
+    shapes: list[tuple[int, int]] = []
+    session = detector._session
+    assert session is not None
+    real_run = session.run
+
+    def _counting_run(output_names, feed, *args, **kwargs):  # type: ignore[no-untyped-def]
+        ids = feed["input_ids"]
+        shapes.append((int(ids.shape[0]), int(ids.shape[1])))
+        return real_run(output_names, feed, *args, **kwargs)
+
+    saved = detector.batch_size
+    session.run = _counting_run
+    try:
+        detector.batch_size = 1
+        shapes.clear()
+        per_window = detector.detect(text)
+        per_shapes = list(shapes)
+        detector.batch_size = 8
+        shapes.clear()
+        batched = detector.detect(text)
+        batched_shapes = list(shapes)
+    finally:
+        detector.batch_size = saved
+        session.run = real_run
+
+    assert per_shapes == [(1, length) for length in lengths]
+    assert batched_shapes == [(len(windows), max(lengths))]
+    assert per_window and len(per_window) == len(batched)
+    for left, right in zip(per_window, batched):
+        assert left.entity_class == right.entity_class
+        assert abs(left.start - right.start) <= 1
+        assert abs(left.end - right.end) <= 1
+
+
 def test_newline_splits_person_names(detector: OnnxNerDetector) -> None:
     text = "Иван Георгиев\nМария Петрова"
     spans = detector.detect(text)
