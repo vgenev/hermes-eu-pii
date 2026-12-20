@@ -70,7 +70,8 @@ Token labels (argmax): `B-PERSON_NAME` (Иван) `I-PERSON_NAME` (Георги�
 
 ## Local artifact cache used by the build
 
-`<HOME>/.hermes/cache/scratch/eu-pii-model/` holds the four verified `bardsai-v1` files
+The local build cache (under `$EU_PII_MODEL_BASE`, default
+`<HERMES_HOME>/plugin-data/eu-pii/models`) holds the four verified `bardsai-v1` files
 (`config.json`, `tokenizer_config.json`, `tokenizer.json`, `model_quantized.onnx`).
 Tests point at it through `EU_PII_MODEL_DIR`; production resolves
 `<plugin data dir>/models/<revision[:12]>/`.

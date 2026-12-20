@@ -1,22 +1,17 @@
 # Template for NousResearch/hermes-agent plugin-catalog/eu-pii.yaml.
 #
-# source.commit and pin must be the full 40-character commit SHA of the
-# published repository once that repository has been pushed. Do not invent a
-# SHA. Replace every REPLACE_WITH_FULL_40_CHAR_SHA below with that commit.
-# The catalog loader's required field is `sha` (the same 40-character value).
+# `sha` must be the full 40-character commit SHA of the published repository
+# once the repository has been pushed. Do not invent a SHA. Replace
+# REPLACE_WITH_FULL_40_CHAR_SHA below with that commit.
 
 name: eu-pii
 version: "0.1.0"
-description: "Local zero-egress EU PII and secret privacy gate (INT8 ONNX + deterministic checksums, fail-closed policy, privacy-safe JSONL receipts)."
-license: Apache-2.0
+description: "Local zero-egress EU PII and secret privacy gate (INT8 ONNX + deterministic checksums, fail-closed policy, privacy-safe JSONL receipts). Disclosure — writes receipts.jsonl, receipts.jsonl.1, receipt_hmac.key, manifest.verified.json and model files under <HERMES_HOME>/plugin-data/eu-pii/; downloads pinned model files from huggingface.co only on `hermes eu-pii fetch-model`; on a route_local verdict POSTs the original conversation to the operator's local_base_url (loopback or RFC1918 only)."
 requires_hermes: ">=0.22.0"
 repo: "https://github.com/REPLACE_WITH_OWNER/hermes-eu-pii"
-update_url: "https://github.com/REPLACE_WITH_OWNER/hermes-eu-pii"
+readme: true
 # full 40-char SHA of the published repo; placeholder until the repo is pushed
 sha: "REPLACE_WITH_FULL_40_CHAR_SHA"
-pin: "REPLACE_WITH_FULL_40_CHAR_SHA"
-source:
-  commit: "REPLACE_WITH_FULL_40_CHAR_SHA"
 maintainer: "REPLACE_WITH_MAINTAINER"
 tier: community
 category: tools
@@ -33,15 +28,3 @@ capabilities:
     - llm_request
     - llm_execution
   requires_env: []
-  config_keys:
-    - enabled_gate
-    - policy_path
-    - fail_mode
-    - model_preset
-    - ner_timeout_ms
-    - local_base_url
-    - local_model
-    - local_timeout_s
-    - rehydrate_responses
-    - rehydrate_allowlist_tools
-    - receipts_max_mb
