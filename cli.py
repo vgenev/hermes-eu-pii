@@ -194,9 +194,14 @@ def _gate(settings: Mapping[str, Any]) -> PrivacyGate:
 
 
 def _tcp_open(base_url: str, timeout: float = 0.4) -> bool:
-    raw = base_url.strip()
-    if not raw:
+    """TCP-probe ``base_url`` only when :func:`is_local_endpoint` accepts it.
+
+    A public URL, ``foo.localhost``, or any other non-local host returns False
+    without opening a socket.
+    """
+    if not is_local_endpoint(base_url):
         return False
+    raw = base_url.strip()
     parsed = urlparse(raw if "://" in raw else f"//{raw}")
     host = parsed.hostname
     if not host:
@@ -375,8 +380,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     except (PolicyError, OSError) as exc:
         policy_error = type(exc).__name__
     base = str(settings.get("local_base_url") or "")
-    reachable = _tcp_open(base) if base else False
+    local_model = str(settings.get("local_model") or "").strip()
+    # Probe only a host the runtime would accept. A public URL is rejected and
+    # never dialed, even though ``local_reachable`` stays false.
+    rejected = bool(base.strip()) and not is_local_endpoint(base)
+    reachable = _tcp_open(base) if base.strip() and not rejected else False
+    model_missing = bool(base.strip()) and not local_model
     warnings = _aux_warnings(_load_user_config())
+    if rejected:
+        warnings.append("eu-pii: local_base_url is not a local endpoint")
+    if model_missing:
+        warnings.append("eu-pii: local_base_url is set but local_model is empty")
     for warning in warnings:
         print(warning, file=sys.stderr)
     payload = {
@@ -389,6 +403,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         "policy_error": policy_error,
         "local_base_url": base,
         "local_reachable": reachable,
+        "local_endpoint_rejected": rejected,
+        "local_model": local_model,
+        "local_model_missing": model_missing,
         "rehydrate_responses": bool(settings.get("rehydrate_responses", True)),
         "warnings": warnings,
     }
@@ -406,6 +423,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"enabled_gate={'yes' if payload['enabled_gate'] else 'no'}")
     print(f"local_base_url={base or '(unset)'}")
     print(f"local_reachable={'yes' if reachable else 'no'}")
+    print(f"local_endpoint_rejected={'yes' if rejected else 'no'}")
+    print(f"local_model={local_model or '(empty)'}")
+    print(f"local_model_missing={'yes' if model_missing else 'no'}")
     print(f"rehydrate_responses={'yes' if payload['rehydrate_responses'] else 'no'}")
     return 0
 

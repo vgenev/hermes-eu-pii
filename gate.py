@@ -631,6 +631,7 @@ class PrivacyGate:
         session_id: str,
         model_rev: str,
         started: float,
+        mint_vault: bool = True,
     ) -> Decision:
         if spans:
             verdict_action = max(self.policy.action_for(span.entity_class) for span in spans)
@@ -656,6 +657,23 @@ class PrivacyGate:
         for span in spans:
             counts[span.entity_class] = counts.get(span.entity_class, 0) + 1
         masked = text
+        # Dry-run tokens stay in this call. They are not written to the vault and
+        # do not advance its counters.
+        staged: dict[tuple[str, str], str] = {}
+        staged_counts: dict[str, int] = {}
+
+        def dry_token(prefix: str, raw: str, *, stable: bool) -> str:
+            if stable:
+                found = staged.get((prefix, raw))
+                if found is not None:
+                    return found
+            number = staged_counts.get(prefix, 0) + 1
+            token = f"[{prefix}_{number}]"
+            staged_counts[prefix] = number
+            if stable:
+                staged[(prefix, raw)] = token
+            return token
+
         for span in sorted(spans, key=lambda item: item.start, reverse=True):
             action = self.policy.action_for(span.entity_class)
             if action < Action.MASK_AND_FORWARD:
@@ -664,8 +682,12 @@ class PrivacyGate:
             prefix = self.policy.rule_for(span.entity_class).placeholder
             # Only mask_and_forward values are recoverable. Block and route_local
             # still scrub to a placeholder so the raw span never leaves in the clear,
-            # but the token is not a vault key.
-            if action == Action.MASK_AND_FORWARD:
+            # but the token is not a vault key. mint_vault=False builds the same
+            # placeholder shape without creating a session or storing the raw value.
+            recoverable = action == Action.MASK_AND_FORWARD
+            if not mint_vault:
+                token = dry_token(prefix, raw, stable=recoverable)
+            elif recoverable:
                 token = self.vault.get_or_mint(session_id, prefix, raw)
             else:
                 token = self.vault.scrub_token(session_id, prefix)
@@ -689,6 +711,7 @@ class PrivacyGate:
         session_id: str = "",
         tool_name: str = "",
         model_rev: str = "",
+        mint_vault: bool = True,
     ) -> Decision:
         """Evaluate plain text: verdict lattice, ``rule_id`` tie-break, masked text, vault mint.
 
@@ -704,6 +727,10 @@ class PrivacyGate:
         ``eu_pii.model_timeout.fail_closed``; any other Exception ->
         ``eu_pii.model_error.fail_closed``. ``Decision.rule_id`` is ``""`` when the
         verdict is ``"allow"``. Only ``mask_and_forward`` spans are minted into the vault.
+        ``mint_vault=False`` still replaces those spans (and block / route_local scrubs)
+        with ``[PREFIX_N]`` tokens, but it does not create a session or store a raw value.
+        The default ``True`` keeps today's vault behaviour. Auxiliary observation and
+        other dry-runs pass ``False`` so the raw text cannot be rehydrated later.
         """
         del tool_name  # receipt label; the hook layer records it, the decision does not
         started = time.perf_counter()
@@ -728,6 +755,7 @@ class PrivacyGate:
                 session_id=session_id,
                 model_rev=self._model_rev(model_rev),
                 started=started,
+                mint_vault=mint_vault,
             )
         except ModelVerificationError as exc:
             reason = getattr(exc, "reason", "missing")
@@ -819,10 +847,13 @@ def _coerce_text(value: Any) -> str:
 
 
 def is_local_endpoint(base_url: str) -> bool:
-    """True when ``base_url`` is http(s) and points at loopback or an RFC1918 host literal.
+    """True when ``base_url`` is http(s) and its host is local, with no DNS lookup.
 
-    Any other scheme (``file:``, ``ftp:``, or none) is not local. A ``file://localhost``
-    path must not count as a loopback chat endpoint.
+    Accepted hosts are exactly ``localhost``, an IPv4 literal in ``127.0.0.0/8``,
+    ``::1``, or an RFC1918 literal (``10/8``, ``172.16/12``, ``192.168/16``).
+    ``foo.localhost`` and every other name are rejected. Any other scheme
+    (``file:``, ``ftp:``, or none) is not local. A ``file://localhost`` path must
+    not count as a loopback chat endpoint.
     """
     if not isinstance(base_url, str):
         return False
@@ -838,7 +869,7 @@ def is_local_endpoint(base_url: str) -> bool:
     host = _hostname(base_url)
     if host is None:
         return False
-    if host == "localhost" or host.endswith(".localhost"):
+    if host == "localhost":
         return True
     return _ip_is_local(host)
 

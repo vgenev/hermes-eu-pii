@@ -171,7 +171,15 @@ rules:
   DOCUMENT_REFERENCE:
     action: allow
     placeholder: DOC_REF
-    rule_id: "eu_pii.document_reference.detected"
+    rule_id: "eu_pii.document_ref.detected"
+  DATE_TIME:
+    action: allow
+    placeholder: DATE_TIME
+    rule_id: "eu_pii.date_time.detected"
+  URL:
+    action: allow
+    placeholder: URL
+    rule_id: "eu_pii.url.detected"
 
 # Reserved system fail-closed rule_ids (always emitted automatically on error):
 # - eu_pii.model_missing.fail_closed
