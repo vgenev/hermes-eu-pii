@@ -337,9 +337,12 @@ def test_tools_advice_gates_the_allowlist(
 ) -> None:
     server, token, _url = ui_server
     _install_writer(monkeypatch, hermes_home)
+    real_loader = cli.load_tools_advice
+    monkeypatch.setattr(cli, "load_tools_advice", lambda: None)
     status, payload = _json(server, "GET", "/api/tools", token=token)
     assert status == 200
     assert payload == {"error": "tools_advice unavailable"}
+    monkeypatch.setattr(cli, "load_tools_advice", real_loader)
 
     module = _advice_module()
     monkeypatch.setitem(sys.modules, "eu_pii.tools_advice", module)
@@ -435,6 +438,7 @@ def test_cli_help_and_new_commands(capsys: pytest.CaptureFixture[str], monkeypat
     assert main(["config", "set", "enabled_gate", "maybe"]) == 2
     assert "expects" in capsys.readouterr().err
 
+    monkeypatch.setattr(cli, "load_tools_advice", lambda: None)
     assert main(["tools"]) == 1
     assert "tools_advice unavailable" in capsys.readouterr().err
 
