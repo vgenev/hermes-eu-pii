@@ -697,25 +697,32 @@ class OnnxNerDetector:
                 raise RuntimeError(f"unsupported ONNX input {name!r}")
         session.run(None, feed)
 
-    def detect(self, text: str) -> list[DetectedSpan]:
-        """Return every Tier-2 entity span detected in ``text`` (may be empty)."""
+    def detect(self, text: str, *, deadline: float | None = None) -> list[DetectedSpan]:
+        """Return every Tier-2 entity span detected in ``text`` (may be empty).
+
+        ``deadline`` is an absolute ``time.perf_counter`` limit from the caller
+        (the request budget that remains). This call still cannot run longer
+        than ``timeout_ms``. Omit it and the window is ``timeout_ms`` from now,
+        which is what a direct scan and the latency bench use.
+        """
         self.warm()
         if not text:
             return []
         assert self._session is not None and self._tokenizer is not None and self._labels is not None
-        deadline = time.perf_counter() + (self.timeout_ms / 1000.0)
-        _raise_if_late(deadline, self.timeout_ms)
+        window = time.perf_counter() + (self.timeout_ms / 1000.0)
+        limit = window if deadline is None else min(window, deadline)
+        _raise_if_late(limit, self.timeout_ms)
         encoding = self._tokenizer.encode(text)
         windows = [encoding, *list(encoding.overflowing)]
         observations: list[tuple[int, int, Any, Any]] = []
         step = self.batch_size if self.batch_size > 0 else 1
         for batch_start in range(0, len(windows), step):
-            _raise_if_late(deadline, self.timeout_ms)
+            _raise_if_late(limit, self.timeout_ms)
             batch = windows[batch_start : batch_start + step]
             observations.extend(self._windows_batch(text, batch))
-            _raise_if_late(deadline, self.timeout_ms)
+            _raise_if_late(limit, self.timeout_ms)
         spans = _spans_from_observations(text, observations, self._labels)
-        _raise_if_late(deadline, self.timeout_ms)
+        _raise_if_late(limit, self.timeout_ms)
         return spans
 
     def _windows_batch(self, text: str, windows: list[Any]) -> list[tuple[int, int, Any, Any]]:

@@ -7,6 +7,7 @@ Dependency direction: ``__init__.py`` / ``cli.py`` -> ``gate.py`` -> (``tier1.py
 from __future__ import annotations
 
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -951,6 +952,25 @@ def _overlaps_protected(start: int, end: int, ranges: list[tuple[int, int]]) -> 
     return any(start < stop and pos < end for pos, stop in ranges)
 
 
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    """True when ``fn`` can take keyword ``name`` (or ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+
+
+def _call_detect(detector: Any, text: str, deadline: float | None) -> list[DetectedSpan]:
+    """Run ``detector.detect``. Pass ``deadline`` only when that callable accepts it."""
+    detect = detector.detect
+    if deadline is not None and _accepts_keyword(detect, "deadline"):
+        return detect(text, deadline=deadline)
+    return detect(text)
+
+
 @dataclass
 class Decision:
     """Result of evaluating one payload against the gate."""
@@ -990,16 +1010,29 @@ class PrivacyGate:
     def policy(self) -> Policy:
         return self._policy
 
-    def scan(self, text: str) -> list[DetectedSpan]:
+    def scan(self, text: str, *, deadline: float | None = None) -> list[DetectedSpan]:
         """Tier 1 + Tier 2 + protected-span filter + threshold filter + overlap resolution.
 
         Raises the detector's ``ModelVerificationError`` / ``ModelTimeoutError`` /
         ``RuntimeError`` — :meth:`decide` is the fail-closed wrapper around this.
+        ``deadline`` is an absolute ``time.perf_counter`` limit. Past it, the scan
+        raises :class:`ModelTimeoutError` before the detector runs. When the
+        detector accepts ``deadline``, the remaining budget is that limit (still
+        capped by the detector's own ``timeout_ms``).
         """
+        if deadline is not None and time.perf_counter() >= deadline:
+            timeout_ms = getattr(self.detector, "timeout_ms", 0)
+            raise ModelTimeoutError(f"NER scan exceeded timeout_ms={timeout_ms}")
         spans = list(find_spans(text))
         if self.detector is None:
             raise ModelVerificationError("NER detector is not loaded", reason="missing")
-        spans.extend(self.detector.detect(text))
+        if deadline is not None and time.perf_counter() >= deadline:
+            timeout_ms = getattr(self.detector, "timeout_ms", 0)
+            raise ModelTimeoutError(f"NER scan exceeded timeout_ms={timeout_ms}")
+        spans.extend(_call_detect(self.detector, text, deadline))
+        if deadline is not None and time.perf_counter() >= deadline:
+            timeout_ms = getattr(self.detector, "timeout_ms", 0)
+            raise ModelTimeoutError(f"NER scan exceeded timeout_ms={timeout_ms}")
         spans = [span for span in spans if 0 <= span.start < span.end <= len(text)]
         protected = [(match.start(), match.end()) for match in PLACEHOLDER_RE.finditer(text)]
         if protected:
@@ -1143,6 +1176,7 @@ class PrivacyGate:
         tool_name: str = "",
         model_rev: str = "",
         mint_vault: bool = True,
+        deadline: float | None = None,
     ) -> Decision:
         """Evaluate plain text: verdict lattice, ``rule_id`` tie-break, masked text, vault mint.
 
@@ -1162,6 +1196,9 @@ class PrivacyGate:
         with ``[PREFIX_N]`` tokens, but it does not create a session or store a raw value.
         The default ``True`` keeps today's vault behaviour. Auxiliary observation and
         other dry-runs pass ``False`` so the raw text cannot be rehydrated later.
+        ``deadline``, when set, is an absolute ``time.perf_counter`` budget shared
+        by every leaf of one request. Past it, this call is
+        ``eu_pii.model_timeout.fail_closed`` and does not start another scan.
         """
         del tool_name  # receipt label; the hook layer records it, the decision does not
         started = time.perf_counter()
@@ -1178,8 +1215,15 @@ class PrivacyGate:
                 model_rev=self._model_rev(model_rev),
                 fail_closed=False,
             )
+        if deadline is not None and time.perf_counter() >= deadline:
+            return self._fail_closed(
+                "eu_pii.model_timeout.fail_closed",
+                started=started,
+                session_id=session_id,
+                model_rev=self._model_rev(model_rev),
+            )
         try:
-            spans = self.scan(text)
+            spans = self.scan(text, deadline=deadline)
             return self._from_spans(
                 text,
                 spans,

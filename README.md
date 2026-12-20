@@ -68,7 +68,7 @@ hermes eu-pii tools allow write_file
 hermes eu-pii test --text 'export OPENAI_API_KEY=sk-live-EXAMPLE-not-a-real-key'
 ```
 
-An `sk-` key is `AUTH_SECRET` / `block` (`eu_pii.secret_key.detected`). On a tool call the model sees `eu-pii blocked tool <name> (eu_pii.secret_key.detected).` That string has no key in it. The receipt records the verdict and the class count, and it does not record the secret. A secret is not masked and forwarded.
+An `sk-` key is `AUTH_SECRET` / `block` (`eu_pii.secret_key.detected`). On a tool call the model sees `eu-pii blocked tool <name> (eu_pii.secret_key.detected).` That string has no key in it. The receipt records the verdict and the class count, and it does not record the secret. A secret in new text is not masked and forwarded — it blocks. A secret that is already in the conversation history (seen in an earlier turn of the same session) is masked to a stable `[SECRET_N]` and forwarded instead, so one old example key in a transcript cannot brick the session; that token is not a vault entry and never rehydrates into a reply.
 
 ### Receipts
 
