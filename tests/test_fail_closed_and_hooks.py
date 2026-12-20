@@ -84,6 +84,7 @@ class FakeCtx:
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.config = dict(config or {})
         self.hooks: dict[str, Any] = {}
+        self.hook_kwargs: dict[str, dict[str, Any]] = {}
         self.middleware: dict[str, Any] = {}
         self.cli_commands: dict[str, dict[str, Any]] = {}
         self.unloads: list[Any] = []
@@ -93,6 +94,7 @@ class FakeCtx:
 
     def register_hook(self, name: str, callback: Any, **kwargs: Any) -> None:
         self.hooks[name] = callback
+        self.hook_kwargs[name] = kwargs
 
     def register_middleware(self, name: str, callback: Any, **kwargs: Any) -> None:
         self.middleware[name] = callback
@@ -195,6 +197,7 @@ def _llm(
     request_id: str,
     api_mode: str = "chat_completions",
     request: dict[str, Any] | None = None,
+    base_url: str = "",
 ) -> tuple[Any, list[Any], Any]:
     request = dict(request) if request is not None else {"messages": [{"role": "user", "content": text}]}
     seen: list[Any] = []
@@ -209,6 +212,7 @@ def _llm(
         api_request_id=request_id,
         session_id=session_id,
         api_mode=api_mode,
+        base_url=base_url,
     )
     result = ctx.middleware["llm_execution"](
         request=rewritten["request"] if isinstance(rewritten, dict) and "request" in rewritten else request,
@@ -217,6 +221,7 @@ def _llm(
         api_request_id=request_id,
         session_id=session_id,
         api_mode=api_mode,
+        base_url=base_url,
     )
     return rewritten, seen, result
 
@@ -237,6 +242,7 @@ def test_register_installs_callbacks(boot) -> None:
     assert command["setup_fn"] is cli.setup_cli
     assert command["handler_fn"] is cli.handle_cli
     assert ctx.unloads
+    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is True
 
 
 @pytest.mark.parametrize("case", ["missing_model", "checksum", "timeout", "runtime", "route_local"])
@@ -1141,3 +1147,255 @@ def test_tool_block_on_route_local_verdict_logs_block_receipt(boot, tmp_path: Pa
     rows = [row for row in plugin.receipts.read() if row.get("tool_name") == "tool:web_search"]
     assert rows
     assert rows[-1]["verdict"] == "block"
+
+
+_SYSTEM_TOKEN = "sk-live-abcdefghijklmnopqrstuvwx123456"
+_SYSTEM_BEARER = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y"
+
+
+def _system_prompt_request() -> dict[str, Any]:
+    leaked = f"{_SYSTEM_TOKEN}\n{_SYSTEM_BEARER}"
+    return {
+        "system": _SYSTEM_BEARER,
+        "instructions": _SYSTEM_TOKEN,
+        "messages": [
+            {"role": "system", "content": leaked},
+            {"role": "developer", "content": _SYSTEM_TOKEN},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+
+
+def test_system_prompt_tokens_are_allowed_unless_scan_is_on(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Example tokens in the static prompt must not fail-close a turn that only says hi."""
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    assert plugin.settings["scan_system_prompt"] is False
+    rewritten, seen, result = _llm(
+        ctx,
+        text="hi",
+        session_id="sys-off",
+        request_id="sys-off",
+        request=_system_prompt_request(),
+    )
+    assert rewritten is None
+    assert len(seen) == 1
+    assert result == {"forwarded": True}
+
+    ctx, plugin = boot({"scan_system_prompt": True})
+    _silence_ner(plugin, monkeypatch)
+    assert plugin.settings["scan_system_prompt"] is True
+    _rewritten, seen, result = _llm(
+        ctx,
+        text="hi",
+        session_id="sys-on",
+        request_id="sys-on",
+        request=_system_prompt_request(),
+    )
+    assert seen == []
+    assert "eu_pii.secret_key.detected" in result.choices[0].message.content
+
+
+def test_leaf_cache_skips_unchanged_leaves_and_rescans_the_changed_one(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot()
+    scanned: list[str] = []
+
+    def _detect(text: str) -> list[Any]:
+        scanned.append(text)
+        return []
+
+    monkeypatch.setattr(plugin.gate.detector, "detect", _detect)
+    request = {
+        "messages": [
+            {"role": "user", "content": "alpha one"},
+            {"role": "assistant", "content": "beta two"},
+        ]
+    }
+    rewritten, seen, result = _llm(ctx, text="alpha one", session_id="cache", request_id="cache-1", request=request)
+    assert rewritten is None and len(seen) == 1 and result == {"forwarded": True}
+    assert scanned == ["alpha one", "beta two"]
+
+    scanned.clear()
+    _llm(ctx, text="alpha one", session_id="cache", request_id="cache-2", request=request)
+    assert scanned == []
+
+    changed = {
+        "messages": [
+            {"role": "user", "content": "alpha one"},
+            {"role": "assistant", "content": "beta CHANGED"},
+        ]
+    }
+    _llm(ctx, text="alpha one", session_id="cache", request_id="cache-3", request=changed)
+    assert scanned == ["beta CHANGED"]
+
+    scanned.clear()
+    _llm(ctx, text="alpha one", session_id="other-session", request_id="cache-4", request=request)
+    assert scanned == ["alpha one", "beta two"]
+
+    ctx.hooks["on_session_reset"](session_id="cache")
+    scanned.clear()
+    _llm(ctx, text="alpha one", session_id="cache", request_id="cache-5", request=request)
+    assert scanned == ["alpha one", "beta two"]
+
+
+def test_unicode_escaped_json_tool_content_is_not_allowed(boot, has_model: bool) -> None:
+    _need_model(has_model)
+    ctx, plugin = boot()
+    payload = json.dumps({"patient": "Иван Георгиев", "diagnosis": "инсулинозависим захарен диабет"})
+    assert "\\u" in payload
+    request = {"messages": [{"role": "tool", "tool_call_id": _CALL_ID, "content": payload}]}
+    rewritten, seen, result = _llm(
+        ctx,
+        text="x",
+        session_id="json-u",
+        request_id="json-u",
+        request=request,
+    )
+    assert seen == []
+    assert rewritten is not None
+    content = rewritten["request"]["messages"][0]["content"]
+    assert "Иван Георгиев" not in content
+    assert "[PERSON_" in content
+    assert rewritten["reason"] == "eu_pii.art9_health.detected"
+    refusal = result.choices[0].message.content
+    assert "eu_pii.route_local_unavailable.fail_closed" in refusal or "eu_pii.art9_health.detected" in refusal
+    blob = plugin.receipts.path.read_text(encoding="utf-8") if plugin.receipts.path.is_file() else ""
+    assert "Иван Георгиев" not in blob
+    assert "инсулинозависим захарен диабет" not in blob
+
+
+def test_receipt_profile_after_register_is_default(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    blocked = ctx.hooks["pre_tool_call"](
+        tool_name="web_search",
+        args={"query": f"paste {SECRET}"},
+        session_id="profile",
+    )
+    assert blocked["action"] == "block"
+    rows = plugin.receipts.read()
+    assert rows
+    assert rows[0]["profile"] == "default"
+
+
+def test_profile_name_prefers_env_then_data_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    data = tmp_path / "profiles" / "ward" / "plugin-data" / "eu-pii"
+    monkeypatch.setattr(eu_pii.receipts, "_default_data_dir", lambda: data)
+    assert eu_pii._active_profile() == "ward"
+    monkeypatch.setenv("HERMES_PROFILE", "clinic")
+    assert eu_pii._active_profile() == "clinic"
+    monkeypatch.delenv("HERMES_PROFILE")
+    monkeypatch.setattr(eu_pii.receipts, "_default_data_dir", lambda: tmp_path / "plugin-data")
+    assert eu_pii._active_profile() == "default"
+
+
+def test_route_local_forwards_when_primary_endpoint_is_already_local(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot()
+
+    def _always_route(
+        text: str,
+        *,
+        session_id: str = "",
+        tool_name: str = "",
+        model_rev: str = "",
+    ) -> Decision:
+        del text, tool_name, model_rev
+        return Decision(
+            verdict="route_local",
+            rule_id="eu_pii.art9_health.detected",
+            session_id=session_id,
+            masked_text="[eu-pii]",
+            fail_closed=False,
+        )
+
+    monkeypatch.setattr(plugin.gate, "decide", _always_route)
+    request = {"messages": [{"role": "user", "content": "hello local primary"}]}
+    _rewritten, seen, result = _llm(
+        ctx,
+        text="hello local primary",
+        session_id="local-primary",
+        request_id="local-primary",
+        request=request,
+        base_url="http://127.0.0.1:8080/v1",
+    )
+    assert len(seen) == 1
+    assert seen[0] == request
+    assert result == {"forwarded": True}
+    rows = _llm_rows(plugin)
+    assert len(rows) == 1
+    assert rows[0]["verdict"] == "route_local"
+    assert rows[0]["rule_id"] == "eu_pii.art9_health.detected"
+
+
+def test_empty_api_request_id_is_judged_from_its_own_payload(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    secret_req = {"messages": [{"role": "user", "content": f"paste {SECRET}"}]}
+    clean_req = {"messages": [{"role": "user", "content": CLEAN}]}
+    ctx.middleware["llm_request"](
+        request=secret_req,
+        original_request=dict(secret_req),
+        api_request_id="",
+        session_id="blank",
+        api_mode="chat_completions",
+    )
+    ctx.middleware["llm_request"](
+        request=clean_req,
+        original_request=dict(clean_req),
+        api_request_id="",
+        session_id="blank",
+        api_mode="chat_completions",
+    )
+    seen: list[Any] = []
+
+    def next_call(payload: Any) -> dict[str, bool]:
+        seen.append(payload)
+        return {"forwarded": True}
+
+    result = ctx.middleware["llm_execution"](
+        request=secret_req,
+        original_request=secret_req,
+        next_call=next_call,
+        api_request_id="",
+        session_id="blank",
+        api_mode="chat_completions",
+    )
+    assert seen == []
+    assert "eu_pii.secret_key.detected" in result.choices[0].message.content
+
+
+def test_auxiliary_observer_passes_mint_vault_false(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot()
+    seen: list[bool] = []
+
+    def _decide(
+        text: str,
+        *,
+        session_id: str = "",
+        tool_name: str = "",
+        model_rev: str = "",
+        mint_vault: bool = True,
+    ) -> Decision:
+        del text, tool_name, model_rev
+        seen.append(mint_vault)
+        return Decision(verdict="allow", rule_id="", session_id=session_id)
+
+    monkeypatch.setattr(plugin.gate, "decide", _decide)
+    ctx.hooks["pre_auxiliary_call"](
+        aux_task="titling",
+        session_id="aux-mint",
+        base_url="https://api.openai.com/v1",
+        request_messages=[{"role": "user", "content": "hello aux"}],
+        system_prompt="system text",
+    )
+    assert seen
+    assert all(flag is False for flag in seen)
+
+
+def test_hold_stream_is_off_when_rehydrate_or_gate_is_off(boot) -> None:
+    ctx, _plugin = boot({"rehydrate_responses": False})
+    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is False
+    ctx, _plugin = boot({"enabled_gate": False})
+    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is False
