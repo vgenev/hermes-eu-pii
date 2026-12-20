@@ -1,8 +1,8 @@
 """``hermes eu-pii`` and ``python -m eu_pii`` handlers.
 
 ``setup_cli(parser)`` receives the argparse subparser for ``hermes eu-pii`` and must add
-subcommands ``status``, ``fetch-model``, ``test``, ``receipts``, ``ui``, ``config``,
-``vault``, and ``tools`` (each with ``--json`` where sensible) and call
+subcommands ``status``, ``fetch-model``, ``test``, ``receipts``, ``export``, ``report``,
+``ui``, ``config``, ``vault``, and ``tools`` (each with ``--json`` where sensible) and call
 ``parser.set_defaults(func=handle_cli)``.
 
 ``cmd_test`` never writes to the production receipts.jsonl.
@@ -23,7 +23,9 @@ import re
 import socket
 import subprocess
 import sys
+import zipfile
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -32,7 +34,8 @@ import yaml
 
 from .gate import Policy, PolicyError, PrivacyGate, is_local_endpoint
 from .onnx_ner import ModelVerificationError, OnnxNerDetector, fetch_model, model_dir, verify_model
-from .receipts import ReceiptSchemaError, ReceiptWriter
+from .receipts import ReceiptSchemaError, ReceiptWriter, problems_for_records
+from .vocab import SYSTEM_RULE_IDS
 
 __all__ = [
     "COMMANDS",
@@ -43,6 +46,8 @@ __all__ = [
     "cmd_fetch_model",
     "cmd_test",
     "cmd_receipts",
+    "cmd_export",
+    "cmd_report",
     "cmd_ui",
     "cmd_config",
     "cmd_vault",
@@ -67,6 +72,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "rehydrate_allowlist_tools": [],
     "tool_allowlist_overrides": {},
     "receipts_max_mb": 25,
+    "receipts_keep": 12,
 }
 
 #: Filled at import end, once the handlers exist. ``handle_cli`` looks this up.
@@ -700,9 +706,23 @@ def setup_cli(parser: argparse.ArgumentParser) -> None:
     receipts = sub.add_parser("receipts", help="Read and check receipts.jsonl")
     receipts.add_argument("--tail", type=int, default=20, help="Show the last N receipts")
     receipts.add_argument("--verdict", default=None, help="Keep only this verdict")
-    receipts.add_argument("--verify", action="store_true", help="Check the schema of every line")
+    receipts.add_argument("--verify", action="store_true", help="Check the schema and hash chain of every line")
     receipts.add_argument("--json", action="store_true", help="Print a JSON object")
     receipts.set_defaults(func=handle_cli, command="receipts")
+
+    export = sub.add_parser("export", help="Export the receipt chain to a zip")
+    export.add_argument("--since", default=None, help="Include receipts at or after this ISO-8601 timestamp")
+    export.add_argument("--until", default=None, help="Include receipts at or before this ISO-8601 timestamp")
+    export.add_argument("--out", required=True, help="Destination .zip path")
+    export.add_argument("--json", action="store_true", help="Print a JSON object")
+    export.set_defaults(func=handle_cli, command="export")
+
+    report = sub.add_parser("report", help="Summarize receipts by verdict, rule, tool, and day")
+    report.add_argument("--month", default=None, help="Limit to one UTC month (YYYY-MM)")
+    report.add_argument("--since", default=None, help="Include receipts at or after this ISO-8601 timestamp")
+    report.add_argument("--until", default=None, help="Include receipts at or before this ISO-8601 timestamp")
+    report.add_argument("--json", action="store_true", help="Print a JSON object")
+    report.set_defaults(func=handle_cli, command="report")
 
     ui = sub.add_parser("ui", help="Serve the local web UI on 127.0.0.1")
     ui.add_argument("--port", type=int, default=0, help="TCP port (0 chooses a free port)")
@@ -964,15 +984,309 @@ def cmd_test(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_receipts(args: argparse.Namespace) -> int:
-    """Print/filter ``receipts.jsonl`` (``--tail``, ``--verdict``) and ``--verify`` the schema.
+_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
-    ``--verify`` reads the log as raw lines. A malformed line is reported (line number
-    and field name only) and the command exits non-zero instead of raising.
+# Standalone verifier shipped inside an export zip. Stdlib only; the hash formula matches
+# :func:`eu_pii.receipts.record_hash_for`. A raw string so ``\n`` stays a source escape.
+_VERIFY_AUDIT_PY = r'''"""Verify an exported eu-pii receipt hash chain. Python 3.10+ stdlib only.
+
+Usage: python verify_audit.py <dir>
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+
+def _canonical(obj: object) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print("usage: python verify_audit.py <dir>", file=sys.stderr)
+        return 2
+    path = Path(argv[1]) / "receipts.jsonl"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        print("line 1", file=sys.stderr)
+        return 1
+    previous: str | None = None
+    number = 0
+    for raw in text.splitlines():
+        number += 1
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except json.JSONDecodeError:
+            print(f"line {number}")
+            return 1
+        if not isinstance(record, dict):
+            print(f"line {number}")
+            return 1
+        prev = record.get("prev_hash")
+        stored = record.get("record_hash")
+        if not isinstance(prev, str):
+            print(f"line {number} (prev_hash)")
+            return 1
+        body = {key: value for key, value in record.items() if key != "record_hash"}
+        try:
+            encoded = (prev + "\n" + _canonical(body)).encode("utf-8")
+        except (TypeError, ValueError):
+            print(f"line {number} (record_hash)")
+            return 1
+        digest = hashlib.sha256(encoded).hexdigest()
+        if not isinstance(stored, str) or stored != digest:
+            print(f"line {number} (record_hash)")
+            return 1
+        if previous is not None and prev != previous:
+            print(f"line {number} (prev_hash)")
+            return 1
+        previous = stored
+    print("OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+'''
+
+
+def _open_receipt_writer() -> ReceiptWriter:
+    """Writer for the plugin data dir, using ``receipts_max_mb`` and ``receipts_keep``."""
+    settings = current_settings()
+    try:
+        max_mb = float(settings.get("receipts_max_mb") or 25)
+    except (TypeError, ValueError):
+        max_mb = 25.0
+    raw_keep = settings.get("receipts_keep", 12)
+    if isinstance(raw_keep, bool) or not isinstance(raw_keep, int):
+        keep = 12
+    else:
+        keep = raw_keep
+    return ReceiptWriter(max_mb=max_mb, keep=keep)
+
+
+def _parse_user_ts(value: str) -> datetime | None:
+    text = value.strip()
+    if not text or len(text) > 64:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _record_ts(record: Mapping[str, Any]) -> datetime | None:
+    raw = record.get("ts")
+    if not isinstance(raw, str):
+        return None
+    return _parse_user_ts(raw)
+
+
+def _parse_month(value: str) -> tuple[int, int] | None:
+    match = _MONTH_RE.fullmatch(value.strip())
+    if match is None:
+        return None
+    month = int(match.group(2))
+    if month < 1 or month > 12:
+        return None
+    return int(match.group(1)), month
+
+
+def _bounds_from_args(
+    args: argparse.Namespace,
+) -> tuple[datetime | None, datetime | None, tuple[int, int] | None, str | None]:
+    since = until = None
+    month: tuple[int, int] | None = None
+    since_raw = getattr(args, "since", None)
+    until_raw = getattr(args, "until", None)
+    month_raw = getattr(args, "month", None)
+    if isinstance(since_raw, str) and since_raw.strip():
+        since = _parse_user_ts(since_raw)
+        if since is None:
+            return None, None, None, "invalid --since"
+    if isinstance(until_raw, str) and until_raw.strip():
+        until = _parse_user_ts(until_raw)
+        if until is None:
+            return None, None, None, "invalid --until"
+    if isinstance(month_raw, str) and month_raw.strip():
+        month = _parse_month(month_raw)
+        if month is None:
+            return None, None, None, "invalid --month"
+    return since, until, month, None
+
+
+def _selected(
+    record: Mapping[str, Any],
+    since: datetime | None,
+    until: datetime | None,
+    month: tuple[int, int] | None,
+) -> bool:
+    if since is None and until is None and month is None:
+        return True
+    moment = _record_ts(record)
+    if moment is None:
+        return False
+    if since is not None and moment < since:
+        return False
+    if until is not None and moment > until:
+        return False
+    if month is not None and (moment.year != month[0] or moment.month != month[1]):
+        return False
+    return True
+
+
+def _bump(bucket: dict[str, int], key: object) -> None:
+    if isinstance(key, str):
+        bucket[key] = bucket.get(key, 0) + 1
+
+
+def _is_fail_closed(rule_id: object) -> bool:
+    if not isinstance(rule_id, str):
+        return False
+    return rule_id in SYSTEM_RULE_IDS or rule_id.endswith(".fail_closed")
+
+
+def _plugin_version() -> str:
+    version = _read_yaml(Path(__file__).resolve().parent / "plugin.yaml").get("version")
+    return version if isinstance(version, str) else ""
+
+
+def _exported_at() -> str:
+    now = datetime.now(timezone.utc)
+    millis = now.microsecond // 1000
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{millis:03d}Z"
+
+
+def _manifest(records: Sequence[Mapping[str, Any]], problems: Sequence[str]) -> dict[str, Any]:
+    verdicts: dict[str, int] = {}
+    policies: set[str] = set()
+    models: set[str] = set()
+    for record in records:
+        _bump(verdicts, record.get("verdict"))
+        policy = record.get("policy_version")
+        if isinstance(policy, str):
+            policies.add(policy)
+        model = record.get("model_rev")
+        if isinstance(model, str):
+            models.add(model)
+    first = records[0].get("ts") if records else None
+    last = records[-1].get("ts") if records else None
+    head = records[-1].get("record_hash") if records else ""
+    return {
+        "exported_at": _exported_at(),
+        "plugin_version": _plugin_version(),
+        "total_records": len(records),
+        "first_ts": first if isinstance(first, str) else None,
+        "last_ts": last if isinstance(last, str) else None,
+        "chain_head": head if isinstance(head, str) else "",
+        "chain_ok": not problems,
+        "verdicts": verdicts,
+        "policy_versions": sorted(policies),
+        "model_revs": sorted(models),
+        "problems": list(problems),
+    }
+
+
+def _write_export_zip(destination: Path, lines: Sequence[str], manifest: Mapping[str, Any]) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = ("\n".join(lines) + "\n") if lines else ""
+    body = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("receipts.jsonl", payload)
+        archive.writestr("manifest.json", body)
+        archive.writestr("verify_audit.py", _VERIFY_AUDIT_PY)
+
+
+def _print_problem_list(
+    problems: Sequence[str], *, as_json: bool, extra: Mapping[str, Any] | None = None
+) -> None:
+    if as_json:
+        body: dict[str, Any] = {"problems": list(problems)}
+        if extra:
+            body.update(extra)
+        print(json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    for problem in problems:
+        print(f"eu-pii: {problem}", file=sys.stderr)
+
+
+def _aggregate(records: Sequence[Mapping[str, Any]], problems: Sequence[str]) -> dict[str, Any]:
+    verdicts: dict[str, int] = {}
+    rules: dict[str, int] = {}
+    tools: dict[str, int] = {}
+    days: dict[str, int] = {}
+    fail_closed = 0
+    for record in records:
+        _bump(verdicts, record.get("verdict"))
+        rule_id = record.get("rule_id")
+        _bump(rules, rule_id)
+        _bump(tools, record.get("tool_name"))
+        if _is_fail_closed(rule_id):
+            fail_closed += 1
+        moment = _record_ts(record)
+        if moment is not None:
+            _bump(days, moment.strftime("%Y-%m-%d"))
+    first = records[0].get("ts") if records else ""
+    last = records[-1].get("ts") if records else ""
+    return {
+        "total": len(records),
+        "fail_closed": fail_closed,
+        "first_ts": first if isinstance(first, str) else "",
+        "last_ts": last if isinstance(last, str) else "",
+        "chain_ok": not problems,
+        "verdicts": verdicts,
+        "rules": rules,
+        "tools": tools,
+        "days": days,
+        "problems": list(problems),
+    }
+
+
+def _render_report(body: Mapping[str, Any]) -> str:
+    lines = [
+        f"total={body['total']}",
+        f"fail_closed={body['fail_closed']}",
+        f"first_ts={body['first_ts']}",
+        f"last_ts={body['last_ts']}",
+        f"chain_ok={'yes' if body['chain_ok'] else 'no'}",
+    ]
+    sections = (
+        ("verdict", "verdicts"),
+        ("rule_id", "rules"),
+        ("tool_name", "tools"),
+        ("day", "days"),
+    )
+    for title, key in sections:
+        lines.append(f"[{title}]")
+        bucket = body.get(key)
+        if isinstance(bucket, Mapping) and bucket:
+            for name in sorted(str(item) for item in bucket):
+                lines.append(f"{name}={bucket[name]}")
+        else:
+            lines.append("(none)")
+    return "\n".join(lines)
+
+
+def cmd_receipts(args: argparse.Namespace) -> int:
+    """Print/filter ``receipts.jsonl`` (``--tail``, ``--verdict``) and ``--verify`` the chain.
+
+    ``--verify`` reads every archive and the active log. A bad line is reported (line
+    number and field name only) and the command exits non-zero instead of raising.
     ``--json`` prints one JSON object in either case.
     """
-    settings = current_settings()
-    writer = ReceiptWriter(max_mb=float(settings.get("receipts_max_mb") or 25))
+    writer = _open_receipt_writer()
     tail = args.tail if isinstance(args.tail, int) else 20
     problems = writer.verify() if args.verify else []
     records: list[dict[str, Any]] = []
@@ -990,6 +1304,68 @@ def cmd_receipts(args: argparse.Namespace) -> int:
     else:
         for record in records:
             print(json.dumps(record, ensure_ascii=False))
+        for problem in problems:
+            print(f"eu-pii: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """Zip the receipt chain (archives and the active log), oldest first.
+
+    ``--since`` / ``--until`` keep records whose ``ts`` is inside the inclusive range.
+    A chain ``verify`` problem refuses the export (nothing is written).
+    """
+    since, until, _month, error = _bounds_from_args(args)
+    if error:
+        print(f"eu-pii: {error}", file=sys.stderr)
+        return 2
+    out = getattr(args, "out", None)
+    if not isinstance(out, str) or not out.strip():
+        print("eu-pii: export needs --out", file=sys.stderr)
+        return 2
+    writer = _open_receipt_writer()
+    problems = writer.verify()
+    as_json = bool(getattr(args, "json", False))
+    if problems:
+        _print_problem_list(problems, as_json=as_json, extra={"chain_ok": False, "ok": False})
+        return 1
+    chosen = [
+        (record, line)
+        for record, line in writer.read_chain_entries()
+        if _selected(record, since, until, None)
+    ]
+    records = [record for record, _line in chosen]
+    slice_problems = problems_for_records(records)
+    manifest = _manifest(records, slice_problems)
+    try:
+        _write_export_zip(Path(out).expanduser(), [line for _record, line in chosen], manifest)
+    except OSError:
+        print("eu-pii: export failed", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(f"exported={Path(out).expanduser()}")
+        print(f"records={manifest['total_records']}")
+        print(f"chain_ok={'yes' if manifest['chain_ok'] else 'no'}")
+        print(f"chain_head={manifest['chain_head']}")
+    return 0 if manifest["chain_ok"] else 1
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Aggregate the receipt chain (archives and the active log) over an optional window."""
+    since, until, month, error = _bounds_from_args(args)
+    if error:
+        print(f"eu-pii: {error}", file=sys.stderr)
+        return 2
+    writer = _open_receipt_writer()
+    problems = writer.verify()
+    records = [record for record in writer.read_chain() if _selected(record, since, until, month)]
+    body = _aggregate(records, problems)
+    if getattr(args, "json", False):
+        print(json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(_render_report(body))
         for problem in problems:
             print(f"eu-pii: {problem}", file=sys.stderr)
     return 1 if problems else 0
@@ -1173,6 +1549,8 @@ COMMANDS.update(
         "fetch-model": cmd_fetch_model,
         "test": cmd_test,
         "receipts": cmd_receipts,
+        "export": cmd_export,
+        "report": cmd_report,
         "ui": cmd_ui,
         "config": cmd_config,
         "vault": cmd_vault,

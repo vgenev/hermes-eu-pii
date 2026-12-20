@@ -3,6 +3,10 @@
 A receipt never contains raw text: only the allowlisted scalar fields in
 :data:`RECEIPT_FIELDS`. ``payload_sha256`` is an HMAC-SHA256 of the canonical
 outbound payload keyed with a per-install random 32-byte key.
+
+``prev_hash`` and ``record_hash`` are a separate unkeyed SHA-256 chain over the
+canonical record so anyone can recompute it offline with the stdlib. The chain
+continues across rotated archives and process restarts.
 """
 
 from __future__ import annotations
@@ -16,12 +20,15 @@ import secrets
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 __all__ = [
     "RECEIPT_FIELDS",
     "ReceiptSchemaError",
+    "canonical_json",
     "receipt_problems",
+    "record_hash_for",
+    "problems_for_records",
     "ReceiptWriter",
 ]
 
@@ -39,6 +46,8 @@ RECEIPT_FIELDS: tuple[str, ...] = (
     "profile",
     "tool_name",
     "latency_ms",
+    "prev_hash",
+    "record_hash",
 )
 
 _ALLOWED_FIELDS = frozenset(RECEIPT_FIELDS)
@@ -54,6 +63,8 @@ _STRING_FIELDS = (
     "policy_version",
     "profile",
     "tool_name",
+    "prev_hash",
+    "record_hash",
 )
 _RECEIPTS_NAME = "receipts.jsonl"
 _KEY_NAME = "receipt_hmac.key"
@@ -138,6 +149,69 @@ def receipt_problems(record: Mapping[str, Any]) -> list[str]:
     return problems
 
 
+def canonical_json(obj: object) -> str:
+    """JSON with sorted keys and no extra whitespace, used by the unkeyed chain."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def record_hash_for(prev_hash: str, record: Mapping[str, Any]) -> str:
+    """SHA-256 of ``prev_hash``, a newline, and the record without ``record_hash``.
+
+    ``prev_hash`` is also inside the canonical object. The hash is unkeyed on purpose.
+    """
+    body = {key: value for key, value in record.items() if key != "record_hash"}
+    payload = prev_hash + "\n" + canonical_json(body)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _link_problems(record: Mapping[str, Any], expected: str | None) -> tuple[list[str], str | None]:
+    """Field names that break the chain, and the next expected ``record_hash``.
+
+    ``expected`` is the previous surviving record's stored hash, or ``None`` for the
+    oldest record still on disk. Retention may drop the genesis record; that record's
+    hash stays inside the oldest survivor's ``record_hash`` and is not reported as a gap.
+    """
+    names: list[str] = []
+    prev = record.get("prev_hash")
+    stored = record.get("record_hash")
+    if not isinstance(prev, str):
+        names.append("prev_hash")
+    elif expected is not None and prev != expected:
+        names.append("prev_hash")
+    computed: str | None = None
+    if isinstance(prev, str):
+        try:
+            computed = record_hash_for(prev, record)
+        except (TypeError, ValueError):
+            computed = None
+    if not isinstance(stored, str) or computed is None or stored != computed:
+        names.append("record_hash")
+    nxt = stored if isinstance(stored, str) else expected
+    return names, nxt
+
+
+def problems_for_records(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Schema and hash-chain problems for one in-memory slice, oldest first.
+
+    Line numbers start at 1. The first record may point at a predecessor that is not
+    in the slice (a time filter, or an archive dropped by retention). Problems name
+    ``line N`` or ``line N (field)`` and never include values.
+    """
+    problems: list[str] = []
+    expected: str | None = None
+    for index, record in enumerate(records, start=1):
+        prefix = f"line {index}"
+        if not isinstance(record, Mapping):
+            problems.append(prefix)
+            continue
+        for problem in receipt_problems(record):
+            problems.append(f"{prefix}: {problem}")
+        names, expected = _link_problems(record, expected)
+        for name in names:
+            problems.append(f"{prefix} ({name})")
+    return problems
+
+
 def _default_data_dir() -> Path:
     """Plugin data dir: ``plugin_data_dir("eu-pii")`` or ``$HERMES_HOME/plugin-data/eu-pii``."""
     try:
@@ -209,7 +283,11 @@ class ReceiptWriter:
     ``onnx_ner.model_dir`` — ``<plugin data dir>/eu-pii``); files are
     ``receipts.jsonl`` and ``receipt_hmac.key`` (32 random bytes, ``0o600``, created once,
     never logged). ``payload_sha256`` = ``hmac.new(key, payload, sha256).hexdigest()``.
-    Rotation renames ``receipts.jsonl`` to ``receipts.jsonl.1`` (replacing an older one).
+
+    Rotation shifts ``receipts.jsonl`` → ``.1``, ``.1`` → ``.2``, and so on, keeping at
+    most ``keep`` archives (default 12) and dropping the oldest. ``max_mb <= 0`` disables
+    rotation. Each record's ``prev_hash`` is the previous record's ``record_hash`` across
+    that whole chain (``""`` only when nothing is on disk yet).
     """
 
     def __init__(
@@ -218,6 +296,7 @@ class ReceiptWriter:
         *,
         max_mb: float = 25,
         profile: str = "",
+        keep: int = 12,
     ) -> None:
         directory = _default_data_dir() if data_dir is None else Path(data_dir)
         self._data_dir = directory.expanduser().resolve()
@@ -225,6 +304,9 @@ class ReceiptWriter:
         os.chmod(self._data_dir, 0o700)
         self._path = self._data_dir / _RECEIPTS_NAME
         self._max_bytes = float(max_mb) * 1024 * 1024
+        if isinstance(keep, bool) or not isinstance(keep, int):
+            keep = 12
+        self._keep = keep if keep > 0 else 0
         self._profile = profile
         self._lock = threading.Lock()
 
@@ -255,12 +337,34 @@ class ReceiptWriter:
         return key
 
     def _rotate_if_needed(self) -> None:
+        if self._max_bytes <= 0:
+            return
         try:
             size = self._path.stat().st_size
         except FileNotFoundError:
             return
         if size <= self._max_bytes:
             return
+        keep = self._keep
+        if keep < 1:
+            try:
+                os.unlink(self._path)
+            except FileNotFoundError:
+                return
+            return
+        oldest = self._data_dir / f"{_RECEIPTS_NAME}.{keep}"
+        try:
+            os.unlink(oldest)
+        except FileNotFoundError:
+            pass
+        for index in range(keep - 1, 0, -1):
+            src = self._data_dir / f"{_RECEIPTS_NAME}.{index}"
+            dst = self._data_dir / f"{_RECEIPTS_NAME}.{index + 1}"
+            try:
+                os.replace(src, dst)
+            except FileNotFoundError:
+                continue
+            os.chmod(dst, 0o600)
         archive = self._data_dir / f"{_RECEIPTS_NAME}.1"
         try:
             os.replace(self._path, archive)
@@ -312,6 +416,7 @@ class ReceiptWriter:
         chosen_profile = self._profile if profile is None else profile
         with self._lock:
             digest = hmac.new(self._load_key(), payload_bytes, hashlib.sha256).hexdigest()
+            prev_hash = self._discover_chain_head()
             record: dict[str, Any] = {
                 "ts": _utc_timestamp(),
                 "receipt_id": "rcpt_" + secrets.token_hex(14),
@@ -325,7 +430,12 @@ class ReceiptWriter:
                 "profile": chosen_profile,
                 "tool_name": tool_name,
                 "latency_ms": latency_ms,
+                "prev_hash": prev_hash,
             }
+            try:
+                record["record_hash"] = record_hash_for(prev_hash, record)
+            except (TypeError, ValueError):
+                raise ReceiptSchemaError("invalid field") from None
             record = {field: record[field] for field in RECEIPT_FIELDS}
             problems = receipt_problems(record)
             if problems:
@@ -376,14 +486,125 @@ class ReceiptWriter:
             return []
         return records[-tail:]
 
-    def _verify_path(self, path: Path, label: str) -> list[str]:
-        """Schema problems for one receipt file. ``label`` is empty for the active log."""
+    def _archive_entries(self) -> list[tuple[int, Path]]:
+        """``(N, path)`` for ``receipts.jsonl.N``, ascending. ``.1`` is the newest archive."""
+        entries: list[tuple[int, Path]] = []
+        prefix = _RECEIPTS_NAME + "."
+        try:
+            children = list(self._data_dir.iterdir())
+        except FileNotFoundError:
+            return []
+        for path in children:
+            if not path.is_file():
+                continue
+            name = path.name
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix) :]
+            if not suffix.isdigit():
+                continue
+            try:
+                index = int(suffix)
+            except ValueError:
+                continue
+            if str(index) != suffix:
+                continue
+            entries.append((index, path))
+        entries.sort()
+        return entries
+
+    def _chain_paths(self) -> list[tuple[Path, str]]:
+        """Oldest archive first, then the active log. The label prefixes verify messages."""
+        paths: list[tuple[Path, str]] = []
+        for index, path in reversed(self._archive_entries()):
+            paths.append((path, f"{_RECEIPTS_NAME}.{index} "))
+        paths.append((self._path, ""))
+        return paths
+
+    def _tip_hash(self, path: Path) -> str | None:
+        """Last stored ``record_hash``.
+
+        ``None`` when the file is missing or has no JSON object (try an older file).
+        ``""`` when a record is present but its tip has no string ``record_hash``.
+        """
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            return None
+        found: str | None = None
+        saw = False
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            saw = True
+            stored = parsed.get("record_hash")
+            found = stored if isinstance(stored, str) else ""
+        if not saw or found is None:
+            return None
+        return found
+
+    def _discover_chain_head(self) -> str:
+        """``record_hash`` of the newest file that holds a record, else ``""``."""
+        candidates = [self._path]
+        candidates.extend(path for _index, path in self._archive_entries())
+        for path in candidates:
+            tip = self._tip_hash(path)
+            if tip is not None:
+                return tip
+        return ""
+
+    def chain_head(self) -> str:
+        """Last ``record_hash`` on disk, or ``""`` when the chain has no record yet."""
+        with self._lock:
+            return self._discover_chain_head()
+
+    def _chain_entries_unlocked(self) -> list[tuple[dict[str, Any], str]]:
+        rows: list[tuple[dict[str, Any], str]] = []
+        for path, _label in self._chain_paths():
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (FileNotFoundError, UnicodeDecodeError):
+                continue
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    rows.append((parsed, line))
+        return rows
+
+    def read_chain(self) -> list[dict[str, Any]]:
+        """Every parsed receipt, oldest archive first, then the active log.
+
+        ``read`` stays on the active file. Corrupt lines are skipped; ``verify`` reports them.
+        """
+        with self._lock:
+            return [record for record, _line in self._chain_entries_unlocked()]
+
+    def read_chain_entries(self) -> list[tuple[dict[str, Any], str]]:
+        """``(record, original_line)`` in chain order. Corrupt lines are skipped."""
+        with self._lock:
+            return self._chain_entries_unlocked()
+
+    def _verify_path(
+        self, path: Path, label: str, expected: str | None
+    ) -> tuple[list[str], str | None]:
+        """Schema and chain problems for one file. ``label`` is empty for the active log."""
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return []
+            return [], expected
         except UnicodeDecodeError:
-            return [f"{label}line 1"]
+            return [f"{label}line 1"], expected
         problems: list[str] = []
         for lineno, line in enumerate(text.splitlines(), start=1):
             if not line.strip():
@@ -399,14 +620,24 @@ class ReceiptWriter:
                 continue
             for problem in receipt_problems(parsed):
                 problems.append(f"{prefix}: {problem}")
-        return problems
+            names, expected = _link_problems(parsed, expected)
+            for name in names:
+                problems.append(f"{prefix} ({name})")
+        return problems, expected
 
     def verify(self) -> list[str]:
-        """Validate every receipt on disk against the schema; return the problems found (``[]`` == clean)."""
+        """Schema and hash-chain problems, oldest archive first (``[]`` == clean).
+
+        Each problem is ``line N``, ``line N: ...``, or ``line N (field)``, with an
+        archive prefix such as ``receipts.jsonl.1`` when the line is not in the active
+        log. Values are never included. A line written before ``prev_hash`` and
+        ``record_hash`` existed is schema-invalid: ``missing field 'prev_hash'`` and
+        ``missing field 'record_hash'``.
+        """
         with self._lock:
-            # Active log keeps an unprefixed ``line N`` so callers can quote a line number.
-            # The rotated generation is named so the two files are not mixed up.
-            problems = self._verify_path(self._path, "")
-            archive = self._data_dir / f"{_RECEIPTS_NAME}.1"
-            problems.extend(self._verify_path(archive, f"{_RECEIPTS_NAME}.1 "))
+            problems: list[str] = []
+            expected: str | None = None
+            for path, label in self._chain_paths():
+                found, expected = self._verify_path(path, label, expected)
+                problems.extend(found)
             return problems
