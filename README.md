@@ -143,6 +143,7 @@ Settings live at `plugins.entries.eu-pii.settings` in `config.yaml`. The manifes
 | `rehydrate_responses` | `true` | Restore placeholders in the final reply. Holds the stream while on. |
 | `rehydrate_allowlist_tools` | `[]` | Local-only tools allowed to receive rehydrated arguments. Default-deny. |
 | `receipts_max_mb` | `25` | Rotate `receipts.jsonl` once it exceeds this size. |
+| `receipts_keep` | `12` | How many rotated `receipts.jsonl.N` archives to keep; the oldest is dropped beyond this. |
 | `persist_vault` | `false` | When true, persist the session placeholder map to encrypted `vault.db`. Default keeps the map in memory. |
 | `tool_allowlist_overrides` | `{}` | Map of tool name to `allow`, `deny`, or `review`. Replaces that tool's curated advisor class. |
 
@@ -157,7 +158,9 @@ Point Hermes `auxiliary` and `compression` routes at the same local endpoint if 
 | `status [--json]` | Model verification, policy version and digest, `fail_mode`, whether `local_base_url` accepts a TCP connection, and warnings for cloud auxiliary or compression routes. |
 | `fetch-model [--preset NAME] [--force] [--json]` | Download the four pinned files, verify size and SHA-256, run a one-sentence smoke inference, write `manifest.verified.json`. |
 | `test (--text TEXT \| --fixture all) [--show-masked] [--json]` | Run Tier 1, Tier 2, and policy locally. Prints classes, offsets, lengths, verdict, `rule_id`, and latency. Does not append to `receipts.jsonl`. `--show-masked` prints the placeholder text. |
-| `receipts [--tail N] [--verdict NAME] [--verify] [--json]` | Read `receipts.jsonl`. `--verify` checks the zero-raw-PII schema and exits non-zero on a bad line. |
+| `receipts [--tail N] [--verdict NAME] [--verify] [--json]` | Read `receipts.jsonl`. `--verify` checks the zero-raw-PII schema and the sha256 hash chain (`prev_hash`/`record_hash`, across archives) and exits non-zero on a bad line or a broken link. |
+| `export [--since ISO] [--until ISO] --out PATH.zip [--json]` | Write an audit bundle: the receipts slice, `manifest.json` (counts, chain head, `chain_ok`), and a stdlib `verify_audit.py`. Refuses to export a broken chain. |
+| `report [--month YYYY-MM] [--since ISO] [--until ISO] [--json]` | Counts by verdict, `rule_id`, tool and day, fail-closed hits, first/last timestamp. |
 | `ui [--port N] [--open]` | Local UI on `127.0.0.1` only, with a per-run token in the URL. `--open` opens that URL. |
 | `config show` | Print the resolved `eu-pii` settings. |
 | `config set <key> <value>` | Write one setting through `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. An allowlist write is refused when the advisor class is `never` or `deny`. |
@@ -193,13 +196,15 @@ Set `policy_path` to a YAML file with the same shape to replace the bundled poli
 
 Each evaluated call appends one JSON object to `<HERMES_HOME>/plugin-data/eu-pii/receipts.jsonl` (directory mode `0700`, file mode `0600`). The only keys are:
 
-`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`, `placeholders`.
+`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`, `placeholders`, `prev_hash`, `record_hash`.
 
 `entity_classes` is a map of class name to integer count. The record has no raw text, no offsets, and no placeholder table. `placeholders` is an integer, default 0: how many `[CLASS_N]` tokens that tool call carried. Chat receipts stay at 0. The tool advisor shows the figure as `observed`.
 
 `payload_sha256` is HMAC-SHA256 of the canonical outbound payload, keyed with `receipt_hmac.key` (32 random bytes, mode `0600`, created once on first write, never logged). The salt is what stops a receipt from being a rainbow table for a short national id. To rotate the key, stop the process, remove `receipt_hmac.key`, and let the next write create a new one. Receipts written under the old key will not match a replay that uses the new key.
 
-When `receipts.jsonl` grows past `receipts_max_mb` (default 25), it is renamed to `receipts.jsonl.1`, replacing any previous archive.
+`prev_hash` / `record_hash` chain the log: `record_hash` is the SHA-256 of `prev_hash` + a newline + the canonical JSON of every other field, and `prev_hash` is the previous record's `record_hash` (empty on the very first record). The chain continues across restarts and across rotated archives, so deleting, reordering or editing a line is detectable offline with `verify_audit.py` from an `export` bundle. It is unkeyed on purpose — anyone can verify it; an attacker who can write the file could recompute it, which is why the keyed `payload_sha256` stays as-is.
+
+When `receipts.jsonl` grows past `receipts_max_mb` (default 25), it is renamed to `receipts.jsonl.1` and older archives shift to `.2`, `.3`, …, keeping `receipts_keep` (default 12) of them. The first record of a new file links to the last record of the previous one.
 
 ### External crosswalk
 
@@ -243,7 +248,7 @@ The gates are the DESIGN §7.2 values, **re-baselined in v0.1.0 on the measured 
 **What it writes.** Under `<HERMES_HOME>/plugin-data/eu-pii/` (default `~/.hermes/plugin-data/eu-pii/`):
 
 - `receipts.jsonl` — privacy-safe JSONL audit records
-- `receipts.jsonl.1` — the previous file, after size rotation
+- `receipts.jsonl.N` — rotated archives, up to `receipts_keep` (default 12)
 - `receipt_hmac.key` — the per-install 32-byte HMAC key
 - `models/<revision>/` — the four verified model files for the pinned revision (`config.json`, `tokenizer_config.json`, `tokenizer.json`, `model_quantized.onnx`)
 - `manifest.verified.json` — the preset, revision, and the digests that were checked

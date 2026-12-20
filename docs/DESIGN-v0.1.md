@@ -119,6 +119,10 @@ config_schema:
     type: integer
     default: 25
     description: "Rotate receipts.jsonl -> receipts.jsonl.1 once file exceeds this size."
+  receipts_keep:
+    type: integer
+    default: 12
+    description: "How many rotated receipts.jsonl.N archives to keep (oldest dropped beyond this)."
   persist_vault:
     type: boolean
     default: false
@@ -566,7 +570,9 @@ Each row carries a short reason (toolset, override, MCP, or unknown) and `observ
 ## 6. Receipt Schema + Future Crosswalk Hook
 
 ### 6.1 Append-Only JSONL Receipt (`<HERMES_HOME>/plugin-data/eu-pii/receipts.jsonl`)
-File created with `os.open(..., O_CREAT | O_APPEND | O_WRONLY, 0o600)` inside a `0o700` directory; rotated atomically to `receipts.jsonl.1` at `receipts_max_mb`.
+File created with `os.open(..., O_CREAT | O_APPEND | O_WRONLY, 0o600)` inside a `0o700` directory; rotated atomically: `receipts.jsonl` -> `.1`, `.1` -> `.2`, … keeping `receipts_keep` (default 12) archives at `receipts_max_mb`.
+
+**Hash chain (local audit trail, v0.1.1).** Each record appends `prev_hash` and `record_hash`: `record_hash = sha256(prev_hash + "\n" + canonical_json(record without record_hash))` with `prev_hash` = the previous record's `record_hash` (`""` on the first record). The chain continues across restarts and across rotated archives (the tip is read from `receipts.jsonl`, else the newest `.N`), so editing, deleting or reordering a line is detectable. `ReceiptWriter.verify()` checks schema + chain links; `receipts --verify` reports problems; `hermes eu-pii export --out audit.zip` writes the receipts slice, a `manifest.json` (counts, `chain_head`, `chain_ok`) and a stdlib `verify_audit.py` that recomputes the chain offline; `hermes eu-pii report` aggregates counts by verdict, `rule_id`, tool and day. The chain is unkeyed on purpose (anyone can verify it); the keyed `payload_sha256` remains the per-endpoint identity proof.
 
 **Exact JSONL record example (1 line per evaluated call):**
 ```json
@@ -574,7 +580,7 @@ File created with `os.open(..., O_CREAT | O_APPEND | O_WRONLY, 0o600)` inside a 
 ```
 
 - **Deterministic `rule_id` tie-breaker:** When multiple classes fire in one payload (above: `BG_EGN` [`mask_and_forward`], `PERSON_NAME` [`mask_and_forward`], `HEALTH_DATA` [`route_local`]), `verdict` takes the lattice maximum (`route_local`) and `rule_id` takes the winning severity's rule (`eu_pii.art9_health.detected`; ties broken by `tier=1` first, then lexical sort on `rule_id`). All triggered classes are still tallied as integer counts in `entity_classes`.
-- **Zero-PII hard check in `receipts.py`:** Before writing, `ReceiptWriter` validates the exact allowlisted top-level keys (`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`, `placeholders`) and asserts `all(isinstance(v, int) for v in entity_classes.values())`. `placeholders` is an int, default `0`: how many `[CLASS_N]` tokens that tool call carried (the tokens the model emitted, before allowlisted rehydration). A chat receipt stays `0`. A `tool:write_file` receipt whose arguments contained two such tokens records `2`. The advisor shows this field as `observed` (§5.4). Note: `payload_sha256` is the SHA-256 of the canonical outbound payload **salted with a per-install random 32-byte key** (`receipt_hmac.key`, `0600`) via `hmac.new(key, payload_bytes, sha256)` so receipts prove payload identity for audit replay without allowing rainbow-table brute-forcing of standalone 10-digit EGNs!
+- **Zero-PII hard check in `receipts.py`:** Before writing, `ReceiptWriter` validates the exact allowlisted top-level keys (`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`, `placeholders`, `prev_hash`, `record_hash`) and asserts `all(isinstance(v, int) for v in entity_classes.values())`. `placeholders` is an int, default `0`: how many `[CLASS_N]` tokens that tool call carried (the tokens the model emitted, before allowlisted rehydration). A chat receipt stays `0`. A `tool:write_file` receipt whose arguments contained two such tokens records `2`. The advisor shows this field as `observed` (§5.4). Note: `payload_sha256` is the SHA-256 of the canonical outbound payload **salted with a per-install random 32-byte key** (`receipt_hmac.key`, `0600`) via `hmac.new(key, payload_bytes, sha256)` so receipts prove payload identity for audit replay without allowing rainbow-table brute-forcing of standalone 10-digit EGNs!
 
 ### 6.2 How External BYO Crosswalks Work (Zero ISO Text Bundled)
 `eu-pii` ships **zero** regulatory prose or copyrighted ISO text; its only compliance contract is the stable `rule_id` string in `receipts.jsonl`. An enterprise DPO or auditor maintains their own private `crosswalk.yaml` outside the plugin repository mapping each `rule_id` to their licensed control framework IDs (e.g., GDPR articles, EU AI Act articles, ISO/IEC 27001:2022 Annex A control IDs, or ISO/IEC 42001:2023 A.x IDs). Any offline reporter (`duckdb`, `jq`, Python script, SIEM) left-joins `receipts.jsonl` on `rule_id` against `crosswalk.yaml` at audit time to render control-grouped evidence tables (`count(verdict)`, `p95(latency_ms)`, `0 fail-open events`). Adding a new standard (e.g., NIS2, DORA, national health rules) or updating internal control wording edits only the external `crosswalk.yaml` — zero plugin code, policy rules, or historical receipts ever change.
