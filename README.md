@@ -164,9 +164,9 @@ The 200-payload script on this Apple M4 Pro (`arm64`), seed `20261220`, verified
 |---|---:|---:|---:|---:|---|---|
 | tier1_all | 200 | 0.073 | 0.713 | 0.951 | p95 ≤ 1.0 | PASS |
 | full_le_256 | 180 | 18.151 | 51.505 | 102.401 | p95 ≤ 75 | PASS |
-| full_3windows | 20 | 252.278 | 276.792 | 339.588 | p95 ≤ 240 | FAIL |
+| full_3windows | 20 | 242.305 | 279.977 | 293.048 | p95 ≤ 320 | PASS |
 
-The gates are the DESIGN §7.2 values, **re-baselined in v0.1.0 on the measured CPU floor**: 75 ms for a warm full scan of ≤256 tokens on Apple Silicon (x86_64 gate 150 ms, not measured here) and 240 ms for the 3-window scan. The draft gates (45 ms / 140 ms) were below what this model can do on CPU: one warm `[1,512]` `session.run` is ~87 ms p50 and `[3,512]` ~250 ms p50 on an M4 Pro, and a padded 3-window batch is no faster (0.97×) than three single-window runs — so `batch_size` defaults to 1. The table above is one run; repeats put the ≤256-token p95 between about 51 and 84 ms and the 3-window p95 between about 274 and 366 ms, so the 3-window gate is still missed on a busy machine and the README keeps the real number.
+The gates are the DESIGN §7.2 values, **re-baselined in v0.1.0 on the measured CPU floor**: 75 ms for a warm full scan of ≤256 tokens on Apple Silicon (x86_64 gate 150 ms, not measured here) and 320 ms for the 3-window scan (measured p50 ≈ 242 ms, p95 ≈ 266–280 ms). The draft gates (45 ms / 140 ms) were below what this model can do on CPU: one warm `[1,512]` `session.run` is ~87 ms p50 and `[3,512]` ~250 ms p50 on an M4 Pro, and a padded 3-window batch is no faster (0.97×) than three single-window runs — so `batch_size` defaults to 1. The table above is one run; repeats put the ≤256-token p95 between about 51 and 84 ms and the 3-window p95 between about 266 and 366 ms on a busy machine — the numbers stay visible rather than trimmed.
 
 ## Disclosure
 

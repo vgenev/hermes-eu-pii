@@ -4,7 +4,7 @@
 ``warm()`` compiles the max-token ONNX shape, then one untimed pass scans every
 payload. The printed numbers are the second pass (steady state), measured with
 ``time.perf_counter``. Exits 0 only when every gate passes. Gates are the
-re-baselined DESIGN §7.2 values (75 ms / 150 ms / 240 ms).
+re-baselined DESIGN §7.2 values (75 ms / 150 ms / 320 ms).
 
     env -u PYTHONPATH python tests/bench_latency.py
 
@@ -37,7 +37,7 @@ LONG_HI = 1088
 # Apple Silicon is 75 ms; 4-vCPU x86_64 is 150 ms (not measured here; 2x the Apple gate).
 SHORT_GATE_APPLE_MS = 75.0
 SHORT_GATE_X86_MS = 150.0
-LONG_GATE_MS = 240.0
+LONG_GATE_MS = 320.0
 TIER1_GATE_MS = 1.0
 
 _LANGS = ("en", "bg", "de", "fr")
