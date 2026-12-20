@@ -1,8 +1,9 @@
-"""``hermes eu-pii {status,fetch-model,test,receipts}`` and ``python -m eu_pii`` handlers.
+"""``hermes eu-pii`` and ``python -m eu_pii`` handlers.
 
 ``setup_cli(parser)`` receives the argparse subparser for ``hermes eu-pii`` and must add
-subcommands ``status``, ``fetch-model``, ``test``, ``receipts`` (each with ``--json`` where
-sensible) and call ``parser.set_defaults(func=handle_cli)``.
+subcommands ``status``, ``fetch-model``, ``test``, ``receipts``, ``ui``, ``config``,
+``vault``, and ``tools`` (each with ``--json`` where sensible) and call
+``parser.set_defaults(func=handle_cli)``.
 
 ``cmd_test`` never writes to the production receipts.jsonl.
 
@@ -15,9 +16,12 @@ imports in a venv that does not ship Hermes.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
+import re
 import socket
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -31,6 +35,7 @@ from .onnx_ner import ModelVerificationError, OnnxNerDetector, fetch_model, mode
 from .receipts import ReceiptSchemaError, ReceiptWriter
 
 __all__ = [
+    "COMMANDS",
     "setup_cli",
     "handle_cli",
     "main",
@@ -38,6 +43,13 @@ __all__ = [
     "cmd_fetch_model",
     "cmd_test",
     "cmd_receipts",
+    "cmd_ui",
+    "cmd_config",
+    "cmd_vault",
+    "cmd_tools",
+    "status_dict",
+    "settings_view",
+    "apply_setting",
 ]
 
 SETTINGS_DEFAULTS: dict[str, Any] = {
@@ -49,10 +61,36 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "local_base_url": "",
     "local_model": "",
     "local_timeout_s": 60,
+    "scan_system_prompt": False,
+    "persist_vault": False,
     "rehydrate_responses": True,
     "rehydrate_allowlist_tools": [],
+    "tool_allowlist_overrides": {},
     "receipts_max_mb": 25,
 }
+
+#: Filled at import end, once the handlers exist. ``handle_cli`` looks this up.
+COMMANDS: dict[str, Any] = {}
+
+_SETTING_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_STATUS_KEYS = ("model_ok", "policy_version", "fail_mode", "persisted_vault", "receipts_path")
+_TYPE_ALIASES = {
+    "boolean": "boolean",
+    "bool": "boolean",
+    "integer": "int",
+    "int": "int",
+    "number": "int",
+    "string": "string",
+    "str": "string",
+    "list": "list",
+    "array": "list",
+    "dict": "dict",
+    "object": "dict",
+    "mapping": "dict",
+}
+_TRUE_WORDS = frozenset({"true", "yes", "on", "1"})
+_FALSE_WORDS = frozenset({"false", "no", "off", "0"})
+_MAX_ENCODED_SETTING = 100_000
 
 _RUNTIME_SETTINGS: dict[str, Any] | None = None
 
@@ -164,15 +202,356 @@ def current_settings() -> dict[str, Any]:
     if _RUNTIME_SETTINGS is not None:
         merged = dict(SETTINGS_DEFAULTS)
         merged.update(_RUNTIME_SETTINGS)
-        return merged
+        return _normalize_settings(merged)
     merged = dict(SETTINGS_DEFAULTS)
     merged.update(_plugin_settings(_load_user_config()))
+    return _normalize_settings(merged)
+
+
+class SettingsError(ValueError):
+    """A setting was rejected or did not persist. The message names the key, not the value."""
+
+
+class AllowlistRejected(Exception):
+    """``check_allow`` refused a change. ``status_body`` is the HTTP 409 payload."""
+
+    def __init__(self, status_body: Mapping[str, Any]) -> None:
+        self.status_body = dict(status_body)
+        super().__init__(self.status_body.get("reason") or self.status_body.get("error") or "rejected")
+
+
+def _copy_value(value: Any) -> Any:
+    if isinstance(value, list):
+        return list(value)
+    if isinstance(value, dict):
+        return dict(value)
+    return value
+
+
+def _copy_defaults() -> dict[str, Any]:
+    copied = {key: _copy_value(value) for key, value in SETTINGS_DEFAULTS.items()}
+    return copied
+
+
+def _type_name_from_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "dict"
+    return "string"
+
+
+def _manifest_specs() -> dict[str, Any]:
+    """Setting definitions from ``plugin.yaml``.
+
+    The manifest today uses ``config_schema``. A sibling change may add ``settings``;
+    that key wins when it is a mapping.
+    """
+    data = _read_yaml(Path(__file__).resolve().parent / "plugin.yaml")
+    specs = data.get("settings")
+    if not isinstance(specs, dict):
+        specs = data.get("config_schema")
+    return specs if isinstance(specs, dict) else {}
+
+
+def setting_defs() -> list[dict[str, Any]]:
+    """``[{key, type, default, description}]`` from the manifest, plus default-only keys."""
+    defs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for key, spec in _manifest_specs().items():
+        if not isinstance(key, str) or not isinstance(spec, dict):
+            continue
+        description = spec.get("description")
+        default = spec.get("default", SETTINGS_DEFAULTS.get(key))
+        defs.append(
+            {
+                "key": key,
+                "type": str(spec.get("type") or _type_name_from_value(default)),
+                "default": _copy_value(default),
+                "description": description if isinstance(description, str) else "",
+            }
+        )
+        seen.add(key)
+    for key, default in SETTINGS_DEFAULTS.items():
+        if key in seen:
+            continue
+        defs.append(
+            {
+                "key": key,
+                "type": _type_name_from_value(default),
+                "default": _copy_value(default),
+                "description": "",
+            }
+        )
+    return defs
+
+
+def known_setting_keys() -> set[str]:
+    return set(SETTINGS_DEFAULTS) | {item["key"] for item in setting_defs()}
+
+
+def expected_type(key: str) -> str:
+    """Normalized type name: ``boolean``, ``int``, ``string``, ``list``, or ``dict``."""
+    for item in setting_defs():
+        if item["key"] == key:
+            raw = str(item.get("type") or "string").strip().lower()
+            return _TYPE_ALIASES.get(raw, "string")
+    if key in SETTINGS_DEFAULTS:
+        raw = _type_name_from_value(SETTINGS_DEFAULTS[key])
+        return _TYPE_ALIASES.get(raw, "string")
+    return "string"
+
+
+def _matches_type(kind: str, value: Any) -> bool:
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "list":
+        return isinstance(value, list)
+    if kind == "dict":
+        return isinstance(value, dict)
+    return False
+
+
+def _normalize_settings(merged: dict[str, Any]) -> dict[str, Any]:
     allow = merged.get("rehydrate_allowlist_tools")
     if isinstance(allow, tuple):
         merged["rehydrate_allowlist_tools"] = list(allow)
-    elif not isinstance(allow, list):
+    elif isinstance(allow, list):
+        merged["rehydrate_allowlist_tools"] = list(allow)
+    else:
         merged["rehydrate_allowlist_tools"] = []
+    overrides = merged.get("tool_allowlist_overrides")
+    if isinstance(overrides, Mapping) and not isinstance(overrides, str):
+        merged["tool_allowlist_overrides"] = dict(overrides)
+    else:
+        merged["tool_allowlist_overrides"] = {}
     return merged
+
+
+def config_file() -> Path:
+    """``$HERMES_HOME/config.yaml`` (``HERMES_HOME`` defaults to ``~/.hermes``)."""
+    return _hermes_home() / "config.yaml"
+
+
+def _parse_encoded(text: str) -> Any:
+    if len(text) > _MAX_ENCODED_SETTING:
+        raise SettingsError("setting value is too large")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError, MemoryError):
+        return text
+
+
+def _coerce_stored(key: str, value: Any) -> Any:
+    """Hermes sometimes stores lists as JSON strings. Restore the declared type."""
+    kind = expected_type(key)
+    if _matches_type(kind, value) or not isinstance(value, str):
+        return value
+    if kind == "boolean":
+        lowered = value.strip().lower()
+        if lowered in _TRUE_WORDS:
+            return True
+        if lowered in _FALSE_WORDS:
+            return False
+        return value
+    if kind == "int":
+        text = value.strip()
+        signed = text[:1] in "+-" and len(text) > 1 and text[1:].isdigit()
+        if text.isdigit() or signed:
+            return int(text)
+        return value
+    if kind in {"list", "dict"}:
+        try:
+            parsed = _parse_encoded(value.strip())
+        except SettingsError:
+            return value
+        if _matches_type(kind, parsed):
+            return parsed
+    return value
+
+
+def persisted_settings() -> dict[str, Any]:
+    """Manifest defaults overlaid with the on-disk plugin entry (not the in-process dict)."""
+    merged = dict(SETTINGS_DEFAULTS)
+    known = known_setting_keys()
+    for key, value in _plugin_settings(_read_yaml(config_file())).items():
+        if isinstance(key, str) and key in known:
+            merged[key] = _coerce_stored(key, value)
+        else:
+            merged[key] = value
+    return _normalize_settings(merged)
+
+
+def settings_view() -> dict[str, Any]:
+    """Body of ``GET /api/settings`` and ``eu-pii config show --json``."""
+    return {
+        "current": persisted_settings(),
+        "defaults": _copy_defaults(),
+        "defs": setting_defs(),
+        "config_path": str(config_file()),
+    }
+
+
+def _known_key(key: Any) -> str:
+    if not isinstance(key, str) or not _SETTING_KEY.fullmatch(key) or key not in known_setting_keys():
+        raise SettingsError(f"unknown setting {key!r}")
+    return key
+
+
+def validate_setting(key: Any, value: Any) -> Any:
+    """Return ``value`` when ``key`` is known and the value matches its type."""
+    checked = _known_key(key)
+    kind = expected_type(checked)
+    if not _matches_type(kind, value):
+        raise SettingsError(f"setting {checked!r} expects {kind}")
+    return value
+
+
+def parse_cli_value(key: str, raw: str) -> Any:
+    """Coerce a ``config set`` argument into the setting's declared type."""
+    checked = _known_key(key)
+    kind = expected_type(checked)
+    if kind == "string":
+        return raw
+    if kind == "boolean":
+        lowered = raw.strip().lower()
+        if lowered in _TRUE_WORDS:
+            return True
+        if lowered in _FALSE_WORDS:
+            return False
+        raise SettingsError(f"setting {checked!r} expects boolean")
+    if kind == "int":
+        text = raw.strip()
+        signed = text[:1] in "+-" and len(text) > 1 and text[1:].isdigit()
+        if text.isdigit() or signed:
+            return int(text)
+        raise SettingsError(f"setting {checked!r} expects int")
+    if kind in {"list", "dict"}:
+        parsed = _parse_encoded(raw.strip())
+        if _matches_type(kind, parsed):
+            return parsed
+        raise SettingsError(f"setting {checked!r} expects {kind}")
+    raise SettingsError(f"setting {checked!r} expects {kind}")
+
+
+def _serialize_config_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def write_config_value(key: str, value: Any) -> None:
+    """``hermes config set plugins.entries.eu-pii.settings.<key> <value>``.
+
+    Lists and dicts are JSON. Tests replace this function; it is the only subprocess.
+    """
+    argument = _serialize_config_value(value)
+    command = ["hermes", "config", "set", f"plugins.entries.eu-pii.settings.{key}", argument]
+    try:
+        completed = subprocess.run(command, check=False, capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise SettingsError("hermes not found on PATH") from exc
+    except OSError as exc:
+        raise SettingsError("could not run hermes") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        message = detail[0] if detail else "hermes config set failed"
+        if len(message) > 300:
+            message = message[:300]
+        raise SettingsError(message)
+
+
+def apply_setting(key: Any, value: Any) -> dict[str, Any]:
+    """Validate, write, re-read, and return the persisted settings. Raises :class:`SettingsError`."""
+    validated = validate_setting(key, value)
+    write_config_value(str(key), validated)
+    current = persisted_settings()
+    if current.get(key) != validated:
+        raise SettingsError(f"setting {key!r} did not persist")
+    return current
+
+
+def load_tools_advice() -> Any:
+    """The sibling ``tools_advice`` module, or ``None`` when it is not importable yet."""
+    import importlib
+
+    try:
+        return importlib.import_module("eu_pii.tools_advice")
+    except ImportError:
+        return None
+
+
+def _advice_text(result: Mapping[str, Any], field: str) -> str:
+    value = result.get(field)
+    return value if isinstance(value, str) else ""
+
+
+def change_allowlist(tool: str, *, add: bool, confirm: bool) -> dict[str, Any]:
+    """Add or remove ``tool`` from ``rehydrate_allowlist_tools``.
+
+    Adding calls ``tools_advice.check_allow``. ``allowed`` false and an unconfirmed
+    ``requires_confirm`` raise :class:`AllowlistRejected`. Removal does not ask the
+    advisor: taking a tool off the list cannot widen egress.
+    """
+    if not isinstance(tool, str) or not tool.strip():
+        raise SettingsError("tool must be a non-empty string")
+    name = tool.strip()
+    module = load_tools_advice()
+    check_allow = getattr(module, "check_allow", None) if module is not None else None
+    if add:
+        if not callable(check_allow):
+            raise SettingsError("tools_advice unavailable")
+        try:
+            result = check_allow(name, persisted_settings())
+        except Exception as exc:
+            raise SettingsError(f"tools_advice failed ({type(exc).__name__})") from exc
+        if not isinstance(result, Mapping):
+            raise SettingsError("tools_advice unavailable")
+        reason = _advice_text(result, "reason")
+        advice = _advice_text(result, "advice")
+        if not result.get("allowed"):
+            raise AllowlistRejected({"error": advice or "not allowed", "advice": advice, "reason": reason})
+        if result.get("requires_confirm") and not confirm:
+            raise AllowlistRejected({"requires_confirm": True, "reason": reason})
+    current = persisted_settings()
+    allow = current.get("rehydrate_allowlist_tools")
+    tools = list(allow) if isinstance(allow, list) else []
+    if add:
+        if name not in tools:
+            tools.append(name)
+    else:
+        tools = [item for item in tools if item != name]
+    if tools == allow:
+        return current
+    return apply_setting("rehydrate_allowlist_tools", tools)
+
+
+def _format_setting(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if isinstance(value, (int, str)):
+        return str(value)
+    return ""
 
 
 def _policy(settings: Mapping[str, Any]) -> Policy:
@@ -325,20 +704,54 @@ def setup_cli(parser: argparse.ArgumentParser) -> None:
     receipts.add_argument("--json", action="store_true", help="Print a JSON object")
     receipts.set_defaults(func=handle_cli, command="receipts")
 
+    ui = sub.add_parser("ui", help="Serve the local web UI on 127.0.0.1")
+    ui.add_argument("--port", type=int, default=0, help="TCP port (0 chooses a free port)")
+    ui.add_argument("--open", dest="open_browser", action="store_true", help="Open the UI in a browser")
+    ui.set_defaults(func=handle_cli, command="ui")
+
+    config = sub.add_parser("config", help="Show or set eu-pii settings")
+    config_sub = config.add_subparsers(dest="config_command", required=True)
+    show = config_sub.add_parser("show", help="Print the effective eu-pii settings")
+    show.add_argument("--json", action="store_true", help="Print a JSON object")
+    show.set_defaults(func=handle_cli, command="config", config_command="show")
+    set_cmd = config_sub.add_parser("set", help="Set one eu-pii setting in Hermes config")
+    set_cmd.add_argument("key", help="Setting name")
+    set_cmd.add_argument("value", help="New value (JSON for lists and dicts; true/false for booleans)")
+    set_cmd.set_defaults(func=handle_cli, command="config", config_command="set")
+    config.set_defaults(func=handle_cli, command="config")
+
+    vault = sub.add_parser("vault", help="List or purge session-vault entries")
+    vault_sub = vault.add_subparsers(dest="vault_command", required=True)
+    vault_list = vault_sub.add_parser("list", help="List vault sessions and entry counts")
+    vault_list.set_defaults(func=handle_cli, command="vault", vault_command="list")
+    vault_purge = vault_sub.add_parser("purge", help="Purge one session or the whole vault")
+    vault_purge.add_argument("--session", default=None, help="Session id to purge (omit to purge every session)")
+    vault_purge.set_defaults(func=handle_cli, command="vault", vault_command="purge")
+    vault.set_defaults(func=handle_cli, command="vault")
+
+    tools = sub.add_parser("tools", help="Advise on tools and edit the rehydrate allowlist")
+    tools_sub = tools.add_subparsers(dest="tools_command", required=False)
+    tools_list = tools_sub.add_parser("list", help="List profile tools and allowlist advice")
+    tools_list.set_defaults(func=handle_cli, command="tools", tools_command="list")
+    tools_allow = tools_sub.add_parser("allow", help="Add a tool to the rehydrate allowlist")
+    tools_allow.add_argument("name", help="Tool name")
+    tools_allow.add_argument("--confirm", action="store_true", help="Confirm a tool the advisor marks for review")
+    tools_allow.set_defaults(func=handle_cli, command="tools", tools_command="allow")
+    tools_disallow = tools_sub.add_parser("disallow", help="Remove a tool from the rehydrate allowlist")
+    tools_disallow.add_argument("name", help="Tool name")
+    tools_disallow.set_defaults(func=handle_cli, command="tools", tools_command="disallow")
+    tools.set_defaults(func=handle_cli, command="tools")
+
     parser.set_defaults(func=handle_cli)
 
 
 def handle_cli(args: argparse.Namespace) -> int:
     """Dispatch parsed args to the command handler (ctx.register_cli_command handler_fn)."""
     command = getattr(args, "command", None)
-    handler = {
-        "status": cmd_status,
-        "fetch-model": cmd_fetch_model,
-        "test": cmd_test,
-        "receipts": cmd_receipts,
-    }.get(str(command or ""))
+    handler = COMMANDS.get(str(command or ""))
     if handler is None:
-        print("eu-pii: choose status, fetch-model, test, or receipts", file=sys.stderr)
+        known = ", ".join(COMMANDS) or "status, fetch-model, test, receipts"
+        print(f"eu-pii: choose {known}", file=sys.stderr)
         return 2
     try:
         code = handler(args)
@@ -362,23 +775,51 @@ def main(argv: Sequence[str] | None = None) -> int:
     return handle_cli(parsed)
 
 
-def cmd_status(args: argparse.Namespace) -> int:
-    """Model verification, policy version/digest, fail_mode, local endpoint probe, aux warnings."""
-    settings = current_settings()
+def _model_report(settings: Mapping[str, Any]) -> dict[str, Any]:
     preset = str(settings.get("model_preset") or "bardsai-v1")
     try:
         model = verify_model(preset)
     except Exception as exc:
         model = {"ok": False, "preset": preset, "dir": "", "errors": [type(exc).__name__]}
-    policy_version = ""
-    policy_version_string = ""
-    policy_error = ""
+    if not isinstance(model, dict):
+        return {"ok": False, "preset": preset, "dir": "", "errors": ["model"]}
+    return model
+
+
+def _policy_report(settings: Mapping[str, Any]) -> tuple[str, str, str]:
     try:
         policy = _policy(settings)
-        policy_version = policy.version
-        policy_version_string = policy.version_string
     except (PolicyError, OSError) as exc:
-        policy_error = type(exc).__name__
+        return "", "", type(exc).__name__
+    except Exception as exc:
+        return "", "", type(exc).__name__
+    return str(policy.version or ""), str(policy.version_string or ""), ""
+
+
+def _persisted_vault() -> bool:
+    try:
+        from .ui import build_vault
+
+        vault = build_vault()
+    except Exception:
+        return False
+    return bool(getattr(vault, "persisted", False))
+
+
+def _receipts_path() -> str:
+    try:
+        from .ui import receipts_data_dir
+
+        return str(Path(receipts_data_dir()) / "receipts.jsonl")
+    except Exception:
+        return ""
+
+
+def _status_report() -> dict[str, Any]:
+    """One pass over the checks ``eu-pii status`` and ``GET /api/status`` share."""
+    settings = current_settings()
+    model = _model_report(settings)
+    policy_version, policy_version_string, policy_error = _policy_report(settings)
     base = str(settings.get("local_base_url") or "")
     local_model = str(settings.get("local_model") or "").strip()
     # Probe only a host the runtime would accept. A public URL is rejected and
@@ -391,21 +832,60 @@ def cmd_status(args: argparse.Namespace) -> int:
         warnings.append("eu-pii: local_base_url is not a local endpoint")
     if model_missing:
         warnings.append("eu-pii: local_base_url is set but local_model is empty")
-    for warning in warnings:
-        print(warning, file=sys.stderr)
-    payload = {
-        "enabled_gate": bool(settings.get("enabled_gate", True)),
+    summary = {
+        "model_ok": bool(model.get("ok")),
+        "policy_version": policy_version_string or policy_version,
         "fail_mode": str(settings.get("fail_mode") or "block"),
-        "model_preset": preset,
+        "persisted_vault": _persisted_vault(),
+        "receipts_path": _receipts_path(),
+    }
+    return {
+        "summary": summary,
+        "settings": settings,
         "model": model,
         "policy_version": policy_version,
         "policy_version_string": policy_version_string,
         "policy_error": policy_error,
-        "local_base_url": base,
-        "local_reachable": reachable,
-        "local_endpoint_rejected": rejected,
+        "base": base,
         "local_model": local_model,
-        "local_model_missing": model_missing,
+        "rejected": rejected,
+        "reachable": reachable,
+        "model_missing": model_missing,
+        "warnings": warnings,
+        "preset": str(settings.get("model_preset") or "bardsai-v1"),
+    }
+
+
+def status_dict(*, _report: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """``GET /api/status`` body. ``cmd_status`` passes the report it already collected."""
+    report = _status_report() if _report is None else _report
+    summary = report["summary"]
+    return {key: summary[key] for key in _STATUS_KEYS}
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """Model verification, policy version/digest, fail_mode, local endpoint probe, aux warnings."""
+    report = _status_report()
+    public = status_dict(_report=report)
+    settings = report["settings"]
+    model = report["model"]
+    preset = report["preset"]
+    warnings = report["warnings"]
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    payload = {
+        "enabled_gate": bool(settings.get("enabled_gate", True)),
+        "fail_mode": public["fail_mode"],
+        "model_preset": preset,
+        "model": model,
+        "policy_version": report["policy_version"],
+        "policy_version_string": report["policy_version_string"],
+        "policy_error": report["policy_error"],
+        "local_base_url": report["base"],
+        "local_reachable": report["reachable"],
+        "local_endpoint_rejected": report["rejected"],
+        "local_model": report["local_model"],
+        "local_model_missing": report["model_missing"],
         "rehydrate_responses": bool(settings.get("rehydrate_responses", True)),
         "warnings": warnings,
     }
@@ -414,18 +894,21 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
     errors = model.get("errors") if isinstance(model, dict) else None
     error_count = len(errors) if isinstance(errors, list) else 0
-    print(f"model_ok={'yes' if model.get('ok') else 'no'}")
+    policy_label = report["policy_version_string"] or report["policy_error"] or "(unavailable)"
+    base = report["base"]
+    local_model = report["local_model"]
+    print(f"model_ok={'yes' if public['model_ok'] else 'no'}")
     print(f"model_preset={preset}")
     print(f"model_dir={model.get('dir', '')}")
     print(f"model_errors={error_count}")
-    print(f"policy_version={policy_version_string or policy_error or '(unavailable)'}")
+    print(f"policy_version={policy_label}")
     print(f"fail_mode={payload['fail_mode']}")
     print(f"enabled_gate={'yes' if payload['enabled_gate'] else 'no'}")
     print(f"local_base_url={base or '(unset)'}")
-    print(f"local_reachable={'yes' if reachable else 'no'}")
-    print(f"local_endpoint_rejected={'yes' if rejected else 'no'}")
+    print(f"local_reachable={'yes' if report['reachable'] else 'no'}")
+    print(f"local_endpoint_rejected={'yes' if report['rejected'] else 'no'}")
     print(f"local_model={local_model or '(empty)'}")
-    print(f"local_model_missing={'yes' if model_missing else 'no'}")
+    print(f"local_model_missing={'yes' if report['model_missing'] else 'no'}")
     print(f"rehydrate_responses={'yes' if payload['rehydrate_responses'] else 'no'}")
     return 0
 
@@ -510,3 +993,189 @@ def cmd_receipts(args: argparse.Namespace) -> int:
         for problem in problems:
             print(f"eu-pii: {problem}", file=sys.stderr)
     return 1 if problems else 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Print the loopback URL and serve the web UI until Ctrl-C."""
+    from .ui import serve
+
+    port = getattr(args, "port", 0)
+    if isinstance(port, bool) or not isinstance(port, int):
+        print("eu-pii: ui port must be an integer", file=sys.stderr)
+        return 2
+    try:
+        return serve(port=port, open_browser=bool(getattr(args, "open_browser", False)))
+    except ValueError as exc:
+        print(f"eu-pii: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """``config show`` prints settings; ``config set`` validates and writes one key."""
+    action = getattr(args, "config_command", None)
+    if action == "show":
+        view = settings_view()
+        if getattr(args, "json", False):
+            print(json.dumps(view, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            for key in sorted(view["current"]):
+                print(f"{key}={_format_setting(view['current'][key])}")
+        return 0
+    if action == "set":
+        try:
+            parsed = parse_cli_value(str(args.key), str(args.value))
+            current = apply_setting(str(args.key), parsed)
+        except SettingsError as exc:
+            print(f"eu-pii: {exc}", file=sys.stderr)
+            return 2
+        print(f"{args.key}={_format_setting(current.get(args.key))}")
+        return 0
+    print("eu-pii: config needs show or set", file=sys.stderr)
+    return 2
+
+
+def _open_vault() -> Any:
+    from .ui import build_vault
+
+    try:
+        return build_vault()
+    except Exception:
+        return None
+
+
+def _plain_field(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, str)):
+        return str(value)
+    return ""
+
+
+def cmd_vault(args: argparse.Namespace) -> int:
+    """``vault list`` prints session counts; ``vault purge`` drops one session or all of them."""
+    action = getattr(args, "vault_command", None)
+    vault = _open_vault()
+    if action == "list":
+        method = getattr(vault, "list_sessions", None) if vault is not None else None
+        if not callable(method):
+            print("sessions=0")
+            return 0
+        try:
+            rows = method()
+        except Exception:
+            print("eu-pii: vault list failed", file=sys.stderr)
+            return 1
+        if not isinstance(rows, list) or not rows:
+            print("sessions=0")
+            return 0
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            session_id = _plain_field(row.get("session_id"))
+            entries = _plain_field(row.get("entries"))
+            last_used = _plain_field(row.get("last_used_at"))
+            print(f"session_id={session_id} entries={entries} last_used_at={last_used}")
+        return 0
+    if action == "purge":
+        method = getattr(vault, "purge", None) if vault is not None else None
+        if not callable(method):
+            print("removed=0")
+            return 0
+        try:
+            removed = method(getattr(args, "session", None))
+        except Exception:
+            print("eu-pii: vault purge failed", file=sys.stderr)
+            return 1
+        if isinstance(removed, bool) or not isinstance(removed, int):
+            print("eu-pii: vault purge failed", file=sys.stderr)
+            return 1
+        print(f"removed={removed}")
+        return 0
+    print("eu-pii: vault needs list or purge", file=sys.stderr)
+    return 2
+
+
+def _cmd_tools_list() -> int:
+    module = load_tools_advice()
+    advise = getattr(module, "advise", None) if module is not None else None
+    if not callable(advise):
+        print("eu-pii: tools_advice unavailable", file=sys.stderr)
+        return 1
+    try:
+        rows = advise(persisted_settings())
+    except Exception as exc:
+        print(f"eu-pii: tools list failed ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    if not isinstance(rows, list):
+        print("eu-pii: tools_advice unavailable", file=sys.stderr)
+        return 1
+    if not rows:
+        print("tools=0")
+        return 0
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        tool = _plain_field(row.get("tool"))
+        toolset = _plain_field(row.get("toolset"))
+        advice = _plain_field(row.get("advice"))
+        listed = _plain_field(row.get("in_allowlist"))
+        print(f"tool={tool} toolset={toolset} advice={advice} in_allowlist={listed}")
+        reason = row.get("reason")
+        if isinstance(reason, str) and reason:
+            print(f"  reason={reason}")
+    return 0
+
+
+def _cmd_tools_change(name: str, *, add: bool, confirm: bool) -> int:
+    try:
+        current = change_allowlist(name, add=add, confirm=confirm)
+    except AllowlistRejected as exc:
+        body = exc.status_body
+        if body.get("requires_confirm"):
+            detail = body.get("reason") if isinstance(body.get("reason"), str) else "review"
+            print(f"eu-pii: confirmation required ({detail})", file=sys.stderr)
+            return 1
+        detail = body.get("reason") if isinstance(body.get("reason"), str) else ""
+        if not detail and isinstance(body.get("advice"), str):
+            detail = str(body.get("advice"))
+        print(f"eu-pii: not allowed ({detail or 'denied'})", file=sys.stderr)
+        return 1
+    except SettingsError as exc:
+        print(f"eu-pii: {exc}", file=sys.stderr)
+        return 1
+    allow = current.get("rehydrate_allowlist_tools")
+    tools = allow if isinstance(allow, list) else []
+    joined = ",".join(item for item in tools if isinstance(item, str))
+    print(f"rehydrate_allowlist_tools={joined}")
+    return 0
+
+
+def cmd_tools(args: argparse.Namespace) -> int:
+    """``tools`` lists advice; ``allow`` / ``disallow`` edit the rehydrate allowlist."""
+    action = getattr(args, "tools_command", None) or "list"
+    if action == "list":
+        return _cmd_tools_list()
+    if action == "allow":
+        return _cmd_tools_change(str(args.name), add=True, confirm=bool(getattr(args, "confirm", False)))
+    if action == "disallow":
+        return _cmd_tools_change(str(args.name), add=False, confirm=True)
+    print("eu-pii: tools needs list, allow, or disallow", file=sys.stderr)
+    return 2
+
+
+COMMANDS.update(
+    {
+        "status": cmd_status,
+        "fetch-model": cmd_fetch_model,
+        "test": cmd_test,
+        "receipts": cmd_receipts,
+        "ui": cmd_ui,
+        "config": cmd_config,
+        "vault": cmd_vault,
+        "tools": cmd_tools,
+    }
+)
