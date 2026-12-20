@@ -5,7 +5,7 @@ Wiring (docs/DESIGN-v0.1.md §1.3) — all callbacks live in this module:
     ctx.register_hook("pre_tool_call", ...)                 scan tool args; None | modify | block
     ctx.register_middleware("llm_request", ...)             rewrite wire api_kwargs before send
     ctx.register_middleware("llm_execution", ...)           wrap next_call(request): block / route_local
-    ctx.register_hook("transform_llm_output", ..., hold_stream=True)   re-hydrate [CLASS_N] in replies
+    ctx.register_hook("transform_llm_output", ..., hold_stream=<rehydrate on>)   re-hydrate [CLASS_N] in replies
     ctx.register_hook("pre_auxiliary_call", ...)            observer: aux-call bypass receipt
     ctx.register_hook("on_session_end", ...)                refresh session vault TTL
     ctx.register_hook("on_session_reset", ...)              evict session vault
@@ -44,8 +44,11 @@ if __name__ == "__init__" and not __package__:
     del _loader, _spec
 
 import copy
+import hashlib
+import inspect
 import json
 import logging
+import os
 import threading
 import urllib.request
 from collections import OrderedDict
@@ -54,6 +57,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from . import cli
+from . import receipts as _receipts
 from .gate import Decision, Policy, PrivacyGate, RouteLocalError, SessionVault, is_local_endpoint
 from .onnx_ner import OnnxNerDetector, model_dir
 from .receipts import ReceiptWriter, receipt_problems
@@ -65,6 +69,7 @@ logger = logging.getLogger("eu_pii")
 _SOURCE = "eu-pii"
 _REDACTED = "[eu-pii]"
 _MAX_DECISIONS = 256
+_MAX_LEAF_DECISIONS = 512
 _SCAN_KEYS = ("messages", "system", "input", "instructions")
 _UNCAUGHT = (KeyboardInterrupt, SystemExit, GeneratorExit)
 _VERDICT_RANK = {"allow": 0, "mask_and_forward": 1, "route_local": 2, "block": 3}
@@ -94,6 +99,12 @@ _TEXT_KEYS = frozenset({
 })
 # Object values here are payload, not envelopes: every string leaf is scanned.
 _DEEP_KEYS = frozenset({"arguments", "input", "json"})
+# A string under one of these keys may itself be JSON. ``json.dumps`` escapes
+# non-ASCII as ``\uXXXX``, which hides Cyrillic from the NER unless we decode first.
+_JSON_TEXT_KEYS = frozenset({"content", "arguments", "output", "text"})
+_SYSTEM_ROLES = frozenset({"system", "developer"})
+_SYSTEM_ROOT_KEYS = frozenset({"system", "instructions"})
+_MESSAGE_LIST_KEYS = frozenset({"messages", "input"})
 _ANTHROPIC_STOP = {
     "stop": "end_turn",
     "length": "max_tokens",
@@ -325,15 +336,50 @@ def _payload_strings(value: Any, path: tuple[Any, ...]) -> list[tuple[tuple[Any,
     return found
 
 
-def _llm_text_leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple[Any, ...], str]]:
+def _skip_system_prompt(value: Any, path: tuple[Any, ...]) -> bool:
+    """System-prompt text that ``scan_system_prompt=false`` must not send to the gate.
+
+    Top-level ``system`` and ``instructions`` are skipped whole. A chat message is
+    skipped only as a direct child of ``messages`` or ``input`` (or of a bare message
+    list) when its role is ``system`` or ``developer``. A nested tool payload keeps
+    its ``role`` field, so a caller cannot hide a secret behind a fake system message.
+    """
+    if path and path[0] in _SYSTEM_ROOT_KEYS:
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    try:
+        role = value.get("role")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if role not in _SYSTEM_ROLES:
+        return False
+    if len(path) == 1 and isinstance(path[0], int):
+        return True
+    return len(path) == 2 and path[0] in _MESSAGE_LIST_KEYS and isinstance(path[1], int)
+
+
+def _llm_text_leaves(
+    value: Any,
+    path: tuple[Any, ...] = (),
+    *,
+    scan_system_prompt: bool = False,
+) -> list[tuple[tuple[Any, ...], str]]:
     """Text-bearing strings of an outbound LLM request.
 
     Protocol-id keys (``id``, ``tool_call_id``, ``call_id``, …) are not scanned.
     ``signature`` and ``encrypted_content`` are opaque and stay out. ``thinking``,
     ``reasoning_content``, ``reasoning``, and ``json`` are scanned. A user string is
     scanned even when it is shaped like ``call_*``, ``toolu_*``, ``fc_*``, or ``ws_*``.
+
+    When ``scan_system_prompt`` is false, system and developer messages and the
+    top-level ``system`` and ``instructions`` keys are left out. Those strings are
+    stable across turns; scanning them every call re-runs NER over the whole prompt
+    and can fail closed on an example token that never changes.
     """
     try:
+        if not scan_system_prompt and _skip_system_prompt(value, path):
+            return []
         if isinstance(value, str):
             return [(path, value)]
         if isinstance(value, (list, tuple)):
@@ -341,10 +387,12 @@ def _llm_text_leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple
             for index, item in enumerate(value):
                 child = path + (index,)
                 try:
+                    if not scan_system_prompt and _skip_system_prompt(item, child):
+                        continue
                     if isinstance(item, str):
                         found.append((child, item))
                     elif isinstance(item, (list, tuple, Mapping)):
-                        found.extend(_llm_text_leaves(item, child))
+                        found.extend(_llm_text_leaves(item, child, scan_system_prompt=scan_system_prompt))
                 except (TypeError, ValueError, AttributeError):
                     continue
             return found
@@ -365,13 +413,86 @@ def _llm_text_leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple
                     elif key in _DEEP_KEYS and isinstance(item, (Mapping, list, tuple)):
                         found.extend(_payload_strings(item, child))
                     elif isinstance(item, (list, tuple, Mapping)):
-                        found.extend(_llm_text_leaves(item, child))
+                        found.extend(_llm_text_leaves(item, child, scan_system_prompt=scan_system_prompt))
                 except (TypeError, ValueError, AttributeError):
                     continue
             return found
     except (TypeError, ValueError, AttributeError):
         return []
     return []
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _decide_accepts_mint_vault(decide: Callable[..., Any]) -> bool:
+    """True when ``decide`` can take ``mint_vault`` (the sibling gate adds it)."""
+    try:
+        parameters = inspect.signature(decide).parameters
+    except (TypeError, ValueError):
+        return False
+    if "mint_vault" in parameters:
+        return True
+    return any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+
+
+def _masked_json_text(document: str, decision: Decision) -> tuple[str, bool]:
+    """Masked document and whether any span was actually replaced.
+
+    An allow whose ``masked_text`` equals ``document`` did not change the payload.
+    The caller keeps the original ``\\u`` encoding in that case.
+    """
+    masked = decision.masked_text
+    if isinstance(masked, str) and masked != document:
+        return masked, True
+    if not isinstance(masked, str) and (decision.fail_closed or decision.verdict != "allow"):
+        return _REDACTED, True
+    return document, False
+
+
+def _json_unicode_container(text: str) -> Any | None:
+    """Decoded JSON object/array when ``text`` is JSON-shaped and contains a ``\\u`` escape.
+
+    ``json.dumps`` defaults to ``ensure_ascii=True``, so a Cyrillic tool result arrives
+    as ASCII ``\\uXXXX`` and the NER never sees the letters. ``None`` means "scan the
+    raw string": not JSON-shaped, no ``\\u``, or ``json.loads`` failed.
+    """
+    if "\\u" not in text:
+        return None
+    stripped = text.lstrip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
+        return None
+    if isinstance(parsed, (dict, list)):
+        return parsed
+    return None
+
+
+def _profile_from_data_path(path: Path) -> str:
+    """``.../profiles/<name>/plugin-data/...`` → ``<name>``, else ``""``."""
+    parts = path.parts
+    for index, part in enumerate(parts[:-2]):
+        if part == "profiles" and parts[index + 2] == "plugin-data":
+            name = parts[index + 1]
+            if name and name not in {".", ".."}:
+                return name
+    return ""
+
+
+def _active_profile() -> str:
+    """Profile stamped on receipts: ``HERMES_PROFILE``, else the data-path name, else ``default``."""
+    raw = os.environ.get("HERMES_PROFILE", "")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    try:
+        data_path = Path(_receipts._default_data_dir())
+    except Exception:
+        return "default"
+    return _profile_from_data_path(data_path) or "default"
 
 
 def _assign(root: Any, path: tuple[Any, ...], value: str) -> None:
@@ -1022,6 +1143,52 @@ class _DecisionCache:
                 self._items.pop(key, None)
 
 
+class _LeafDecisionCache:
+    """Per-session LRU of leaf decisions. A hit does not call ``gate.decide``.
+
+    Placeholder numbers belong to one session, so the key is ``(session_id, sha256(text))``
+    and the bucket is dropped with the session. ``512`` entries, oldest evicted first.
+    ``fail_closed`` results are not stored: a timeout must be allowed to try again.
+    """
+
+    def __init__(self, max_entries: int = _MAX_LEAF_DECISIONS) -> None:
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._sessions: dict[str, OrderedDict[str, Decision]] = {}
+
+    def get(self, session_id: str, key: str) -> Decision | None:
+        with self._lock:
+            bucket = self._sessions.get(session_id)
+            if bucket is None:
+                return None
+            decision = bucket.get(key)
+            if decision is None:
+                return None
+            bucket.move_to_end(key)
+            return decision
+
+    def put(self, session_id: str, key: str, decision: Decision) -> None:
+        if decision.fail_closed:
+            return
+        with self._lock:
+            bucket = self._sessions.get(session_id)
+            if bucket is None:
+                bucket = OrderedDict()
+                self._sessions[session_id] = bucket
+            bucket[key] = decision
+            bucket.move_to_end(key)
+            while len(bucket) > self._max > 0:
+                bucket.popitem(last=False)
+
+    def drop_session(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+
+
 class _Plugin:
     def __init__(
         self,
@@ -1036,6 +1203,7 @@ class _Plugin:
         self.vault = vault
         self.receipts = receipts
         self.decisions = _DecisionCache()
+        self.leaf_cache = _LeafDecisionCache()
 
     def _enabled(self) -> bool:
         return bool(self.settings.get("enabled_gate", True))
@@ -1125,13 +1293,163 @@ class _Plugin:
             fail_closed=False,
         )
 
-    def _leaves(self, pairs: list[tuple[tuple[Any, ...], str]], *, session_id: str, rehydrate: bool) -> list[_Leaf]:
+    def _scan_system_prompt(self) -> bool:
+        return bool(self.settings.get("scan_system_prompt", False))
+
+    def _call_decide(self, text: str, *, session_id: str, mint_vault: bool) -> Decision:
+        kwargs: dict[str, Any] = {"session_id": session_id, "tool_name": ""}
+        # The observer must not mint placeholders for text it only watches. Older gates
+        # have no ``mint_vault`` parameter; passing it there would raise and fail closed.
+        if mint_vault is False and _decide_accepts_mint_vault(self.gate.decide):
+            kwargs["mint_vault"] = False
+        return self.gate.decide(text, **kwargs)
+
+    def _cached_decide(self, text: str, *, session_id: str, mint_vault: bool) -> Decision:
+        key = _sha256_text(text)
+        if mint_vault:
+            cached = self.leaf_cache.get(session_id, key)
+            if cached is not None:
+                return cached
+        decision = self._call_decide(text, session_id=session_id, mint_vault=mint_vault)
+        if mint_vault:
+            self.leaf_cache.put(session_id, key, decision)
+        return decision
+
+    def _decode_nested_json(
+        self,
+        node: Any,
+        *,
+        session_id: str,
+        mint_vault: bool,
+    ) -> tuple[Any, list[Decision]]:
+        """Mask nested ``\\u`` JSON strings. Plain strings stay for the parent document scan.
+
+        A diagnosis value on its own is not Art. 9 to this NER; the same letters inside
+        the decoded object are. Nested documents are scanned on their own so their keys
+        stay in view, then folded back as strings.
+        """
+        if isinstance(node, str):
+            nested = _json_unicode_container(node)
+            if nested is None:
+                return node, []
+            prepared, decisions = self._decode_nested_json(nested, session_id=session_id, mint_vault=mint_vault)
+            try:
+                encoded = json.dumps(prepared, ensure_ascii=False)
+            except (TypeError, ValueError):
+                return node, decisions
+            decision = self._cached_decide(encoded, session_id=session_id, mint_vault=mint_vault)
+            decisions.append(decision)
+            replacement, changed = _masked_json_text(encoded, decision)
+            if changed:
+                return replacement, decisions
+            return node, decisions
+        if isinstance(node, list):
+            decisions: list[Decision] = []
+            rewritten: list[Any] = []
+            for item in node:
+                new_item, item_decisions = self._decode_nested_json(
+                    item,
+                    session_id=session_id,
+                    mint_vault=mint_vault,
+                )
+                rewritten.append(new_item)
+                decisions.extend(item_decisions)
+            return rewritten, decisions
+        if isinstance(node, dict):
+            decisions = []
+            rewritten_dict: dict[Any, Any] = {}
+            for key, item in node.items():
+                new_item, item_decisions = self._decode_nested_json(
+                    item,
+                    session_id=session_id,
+                    mint_vault=mint_vault,
+                )
+                rewritten_dict[key] = new_item
+                decisions.extend(item_decisions)
+            return rewritten_dict, decisions
+        return node, []
+
+    def _leaf_from_json_unicode(
+        self,
+        path: tuple[Any, ...],
+        text: str,
+        scanned: str,
+        *,
+        session_id: str,
+        mint_vault: bool,
+    ) -> _Leaf | None:
+        """One leaf for a ``\\u``-escaped JSON string, or ``None`` to scan ``scanned`` raw."""
+        key = path[-1] if path else None
+        if not isinstance(key, str) or key not in _JSON_TEXT_KEYS:
+            return None
+        parsed = _json_unicode_container(scanned)
+        if parsed is None:
+            return None
+        # Distinct from the raw-text cache: an allow of the escaped ASCII must not
+        # satisfy a later decoded scan of the same bytes.
+        cache_key = "json:" + _sha256_text(scanned)
+        if mint_vault:
+            cached = self.leaf_cache.get(session_id, cache_key)
+            if cached is not None:
+                return _Leaf(path, text, scanned, cached)
+        prepared, decisions = self._decode_nested_json(parsed, session_id=session_id, mint_vault=mint_vault)
+        try:
+            document = json.dumps(prepared, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+        # One scan of the decoded document, not of each value. Isolated values drop
+        # the key context the NER uses for Art. 9 (a bare diagnosis string is an allow).
+        decision = self._cached_decide(document, session_id=session_id, mint_vault=mint_vault)
+        decisions.append(decision)
+        combined = _combine(decisions, session_id=session_id)
+        replacement, changed = _masked_json_text(document, decision)
+        if changed:
+            combined.masked_text = replacement
+        elif prepared != parsed:
+            combined.masked_text = document
+        else:
+            combined.masked_text = text
+        if mint_vault:
+            self.leaf_cache.put(session_id, cache_key, combined)
+        return _Leaf(path, text, scanned, combined)
+
+    def _leaves(
+        self,
+        pairs: list[tuple[tuple[Any, ...], str]],
+        *,
+        session_id: str,
+        rehydrate: bool,
+        mint_vault: bool = True,
+    ) -> list[_Leaf]:
         leaves: list[_Leaf] = []
         for path, text in pairs:
             scanned = self.vault.rehydrate(session_id, text) if rehydrate else text
-            decision = self.gate.decide(scanned, session_id=session_id, tool_name="")
+            json_leaf = self._leaf_from_json_unicode(
+                path,
+                text,
+                scanned,
+                session_id=session_id,
+                mint_vault=mint_vault,
+            )
+            if json_leaf is not None:
+                leaves.append(json_leaf)
+                continue
+            decision = self._cached_decide(scanned, session_id=session_id, mint_vault=mint_vault)
             leaves.append(_Leaf(path, text, scanned, decision))
         return leaves
+
+    def _llm_pairs(self, current: Mapping[str, Any]) -> list[tuple[tuple[Any, ...], str]]:
+        scan_system = self._scan_system_prompt()
+        pairs: list[tuple[tuple[Any, ...], str]] = []
+        for key in _SCAN_KEYS:
+            if key not in current:
+                continue
+            pairs.extend(_llm_text_leaves(current[key], (key,), scan_system_prompt=scan_system))
+        return pairs
+
+    def _judge_llm(self, current: Mapping[str, Any], session_id: str) -> tuple[list[_Leaf], Decision]:
+        leaves = self._leaves(self._llm_pairs(current), session_id=session_id, rehydrate=False)
+        return leaves, _combine([leaf.decision for leaf in leaves], session_id=session_id)
 
     def on_pre_tool_call(
         self,
@@ -1196,7 +1514,9 @@ class _Plugin:
         decision = self._failure(session_id, "eu_pii.model_error.fail_closed")
         if isinstance(original, dict):
             decision.original_request = original
-        self.decisions.put(request_id, decision)
+        # An empty id is the collision key. Execution re-judges instead of reading it.
+        if request_id:
+            self.decisions.put(request_id, decision)
         mode = api_mode or "chat_completions"
         self._receipt(decision, b"", f"llm:{mode}")
 
@@ -1207,9 +1527,16 @@ class _Plugin:
         api_request_id: str = "",
         session_id: str = "",
         api_mode: str = "",
+        base_url: str = "",
         **_: Any,
     ) -> dict[str, Any] | None:
-        """Evaluate outbound text. Store the decision; mask, or scrub on block / route_local."""
+        """Evaluate outbound text. Store the decision; mask, or scrub on block / route_local.
+
+        ``base_url`` is the primary endpoint Hermes is about to call. ``on_llm_execution``
+        uses it to skip a local hop when that endpoint is already local. An empty
+        ``api_request_id`` is not cached: concurrent calls would share the key ``""``.
+        """
+        del base_url  # execution reads the same kwarg Hermes passes to both middleware hooks
         request_id = str(api_request_id or "")
         session = str(session_id or "")
         mode = api_mode or "chat_completions"
@@ -1218,14 +1545,10 @@ class _Plugin:
                 return None
             current = request if isinstance(request, dict) else {}
             original = original_request if isinstance(original_request, dict) else current
-            pairs: list[tuple[tuple[Any, ...], str]] = []
-            for key in _SCAN_KEYS:
-                if key in current:
-                    pairs.extend(_llm_text_leaves(current[key], (key,)))
-            leaves = self._leaves(pairs, session_id=session, rehydrate=False)
-            combined = _combine([leaf.decision for leaf in leaves], session_id=session)
+            leaves, combined = self._judge_llm(current, session)
             combined.original_request = original
-            self.decisions.put(request_id, combined)
+            if request_id:
+                self.decisions.put(request_id, combined)
             if combined.verdict == "allow":
                 if self.gate.log_allows:
                     self._receipt(combined, _canonical(original), f"llm:{mode}")
@@ -1296,26 +1619,58 @@ class _Plugin:
         api_request_id: str = "",
         session_id: str = "",
         api_mode: str = "",
+        base_url: str = "",
         **_: Any,
     ) -> Any:
-        """Forward allow / mask once. Block refuses. ``route_local`` posts the pristine request."""
+        """Forward allow / mask once. Block refuses. ``route_local`` posts the pristine request.
+
+        When Hermes's primary ``base_url`` is already local, ``route_local`` calls
+        ``next_call(original_request)`` instead of opening a second local HTTP hop.
+        An empty ``api_request_id`` is judged here: the request cache cannot key it.
+        """
         forwarded = False
         mode = api_mode or "chat_completions"
         session = str(session_id or "")
+        request_id = str(api_request_id or "")
+        primary = base_url if isinstance(base_url, str) else ""
         try:
             if not self._enabled():
                 forwarded = True
                 return next_call(request) if callable(next_call) else synthetic_refusal(mode, "eu_pii.model_error.fail_closed")
-            decision = self.decisions.pop(str(api_request_id or ""))
-            if decision is None:
-                missing = self._failure(session, "eu_pii.model_error.fail_closed")
-                self._receipt(missing, b"", f"llm:{mode}")
-                return synthetic_refusal(mode, missing.rule_id)
+            if not request_id:
+                source = original_request if isinstance(original_request, dict) else None
+                if source is None and isinstance(request, dict):
+                    source = request
+                if not isinstance(source, dict):
+                    source = {}
+                decision = self._judge_llm(source, session)[1]
+                decision.original_request = source
+            else:
+                decision = self.decisions.pop(request_id)
+                if decision is None:
+                    missing = self._failure(session, "eu_pii.model_error.fail_closed")
+                    self._receipt(missing, b"", f"llm:{mode}")
+                    return synthetic_refusal(mode, missing.rule_id)
             if decision.verdict in {"allow", "mask_and_forward"} and not decision.fail_closed:
                 forwarded = True
                 if not callable(next_call):
                     raise RuntimeError("next_call missing")
                 return next_call(request)
+            if decision.verdict == "route_local" and is_local_endpoint(primary):
+                # Flag before next_call so a provider exception stays a provider exception.
+                forwarded = True
+                if not callable(next_call):
+                    raise RuntimeError("next_call missing")
+                if isinstance(original_request, dict):
+                    payload: Any = original_request
+                elif isinstance(decision.original_request, dict):
+                    payload = decision.original_request
+                else:
+                    payload = request
+                result = next_call(payload)
+                source = payload if isinstance(payload, dict) else {}
+                self._receipt(decision, _canonical(source), f"llm:{mode}")
+                return result
             if decision.verdict == "route_local":
                 return self._route_local(decision, original_request, mode, session)
             rule = decision.rule_id or "eu_pii.model_error.fail_closed"
@@ -1367,10 +1722,16 @@ class _Plugin:
             if is_local_endpoint(base_url or ""):
                 return None
             session = str(session_id or "")
-            pairs = _llm_text_leaves(request_messages) if request_messages is not None else []
+            pairs = (
+                _llm_text_leaves(request_messages, scan_system_prompt=self._scan_system_prompt())
+                if request_messages is not None
+                else []
+            )
             if isinstance(system_prompt, str) and system_prompt:
                 pairs.append((("system_prompt",), system_prompt))
-            leaves = self._leaves(pairs, session_id=session, rehydrate=False)
+            # Watch only. mint_vault=False (when the gate accepts it) so an aux preview
+            # does not create SessionVault entries for text this hook cannot block.
+            leaves = self._leaves(pairs, session_id=session, rehydrate=False, mint_vault=False)
             if not leaves:
                 return None
             combined = _combine([leaf.decision for leaf in leaves], session_id=session)
@@ -1421,6 +1782,7 @@ class _Plugin:
             session = str(session_id)
             self.vault.evict(session)
             self.decisions.drop_session(session)
+            self.leaf_cache.drop_session(session)
         except BaseException as exc:
             if _propagate(exc):
                 raise
@@ -1430,6 +1792,7 @@ class _Plugin:
         try:
             self.vault.clear()
             self.decisions.clear()
+            self.leaf_cache.clear()
         except BaseException as exc:
             if _propagate(exc):
                 raise
@@ -1439,7 +1802,10 @@ class _Plugin:
         ctx.register_hook("pre_tool_call", self.on_pre_tool_call)
         ctx.register_middleware("llm_request", self.on_llm_request)
         ctx.register_middleware("llm_execution", self.on_llm_execution)
-        ctx.register_hook("transform_llm_output", self.on_transform_llm_output, hold_stream=True)
+        # Holding the stream is only useful while replies are rehydrated. A disabled
+        # gate, or rehydrate_responses=false, must leave token streaming alone.
+        hold_stream = bool(self._enabled() and self.settings.get("rehydrate_responses", True))
+        ctx.register_hook("transform_llm_output", self.on_transform_llm_output, hold_stream=hold_stream)
         ctx.register_hook("pre_auxiliary_call", self.on_pre_auxiliary_call)
         ctx.register_hook("on_session_end", self.on_session_end)
         ctx.register_hook("on_session_reset", self.on_session_reset)
@@ -1507,6 +1873,7 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
         "local_base_url": str(cfg("local_base_url", defaults["local_base_url"]) or ""),
         "local_model": str(cfg("local_model", defaults["local_model"]) or ""),
         "local_timeout_s": local_timeout,
+        "scan_system_prompt": _as_bool(cfg("scan_system_prompt", False), False),
         "rehydrate_responses": _as_bool(cfg("rehydrate_responses", defaults["rehydrate_responses"]), True),
         "rehydrate_allowlist_tools": _as_str_list(cfg("rehydrate_allowlist_tools", [])),
         "receipts_max_mb": max_mb if max_mb > 0 else int(defaults["receipts_max_mb"]),
@@ -1578,6 +1945,7 @@ def _fallback_settings() -> dict[str, Any]:
         "local_base_url": "",
         "local_model": "",
         "local_timeout_s": defaults["local_timeout_s"],
+        "scan_system_prompt": False,
         "rehydrate_responses": False,
         "rehydrate_allowlist_tools": [],
         "receipts_max_mb": defaults["receipts_max_mb"],
@@ -1597,7 +1965,7 @@ def _install_fail_closed(ctx: Any, settings: dict[str, Any]) -> None:
         max_mb = int(armed.get("receipts_max_mb") or cli.SETTINGS_DEFAULTS["receipts_max_mb"])
     except (TypeError, ValueError):
         max_mb = int(cli.SETTINGS_DEFAULTS["receipts_max_mb"])
-    receipts = ReceiptWriter(max_mb=max_mb)
+    receipts = ReceiptWriter(max_mb=max_mb, profile=_active_profile())
     plugin = _Plugin(settings=armed, gate=_FailClosedGate(), vault=SessionVault(), receipts=receipts)
     _STATE = plugin
     plugin.attach(ctx)
@@ -1639,7 +2007,7 @@ def register(ctx: Any) -> None:
             vault=vault,
             fail_mode=settings["fail_mode"],
         )
-        receipts = ReceiptWriter(max_mb=settings["receipts_max_mb"])
+        receipts = ReceiptWriter(max_mb=settings["receipts_max_mb"], profile=_active_profile())
         plugin = _Plugin(settings=settings, gate=gate, vault=vault, receipts=receipts)
         _STATE = plugin
         plugin.attach(ctx)

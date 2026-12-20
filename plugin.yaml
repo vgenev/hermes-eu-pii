@@ -27,6 +27,10 @@ config_schema:
     type: boolean
     default: true
     description: "Master switch when plugin is enabled in profile."
+  scan_system_prompt:
+    type: boolean
+    default: false
+    description: "Also scan system/developer messages and top-level system and instructions. Off by default so a static prompt is not re-scanned on every turn."
   policy_path:
     type: string
     default: ""
