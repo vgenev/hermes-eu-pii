@@ -32,7 +32,7 @@ def _payload_root() -> Path | None:
     env = os.environ.get("HERMES_PAYLOAD", "").strip()
     candidates = [Path(env)] if env else []
     candidates += [
-        Path("<HERMES_PAYLOAD>"),
+        Path("/Applications") / "Hermes Agent.app" / "Contents" / "Resources" / "agent-payload",
         Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "hermes-agent",
     ]
     for cand in candidates:
@@ -470,8 +470,10 @@ def _assert_wire_transports(
     script.write_text(_TRANSPORT_VALIDATOR, encoding="utf-8")
     root = _payload_root()
     assert root is not None
-    sites = sorted(root.glob("venv/lib/python*/site-packages")) or sorted(
-        root.glob("hermes-agent/.venv/lib/python*/site-packages")
+    sites = (
+        sorted(root.glob("venv/lib/python*/site-packages"))
+        or sorted(root.glob("hermes-agent/.venv/lib/python*/site-packages"))
+        or sorted(root.glob("tools/python-*/lib/python*/site-packages"))
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join([str(root / "hermes-agent"), *[str(p) for p in sites]])
