@@ -167,6 +167,24 @@ def test_mixed_card_separators_are_rejected() -> None:
 
 
 @pytest.mark.parametrize(
+    "text, pan",
+    [
+        ("4111 1111 1111 1111 12/28", "4111 1111 1111 1111"),
+        ("4111-1111-1111-1111 12/28", "4111-1111-1111-1111"),
+        ("4111 1111 1111 1111 123", "4111 1111 1111 1111"),
+    ],
+)
+def test_card_followed_by_expiry_or_cvv_keeps_the_pan(text: str, pan: str) -> None:
+    assert hits(text) == [("PAYMENT_CARD", pan)]
+
+
+def test_non_luhn_run_with_expiry_or_cvv_is_not_a_card() -> None:
+    assert scan("4111 1111 1111 1112 12/28") == []
+    assert scan("4111 1111 1111 1112 123") == []
+    assert scan("4111 1111 1111 1111 1111") == []
+
+
+@pytest.mark.parametrize(
     "text, digits",
     [
         ("CVV: 123", "123"),
@@ -296,6 +314,16 @@ def test_email_negatives(text: str) -> None:
     assert scan(text) == []
 
 
+def test_enclosing_iban_beats_inner_egn() -> None:
+    text = "Pay NL89ABNA8001010008 today"
+    assert hits(text) == [("BANK_ACCOUNT_IDENTIFIER", "NL89ABNA8001010008")]
+
+
+def test_enclosing_email_beats_inner_egn() -> None:
+    text = "mail 8001010008@example.com now"
+    assert hits(text) == [("EMAIL_ADDRESS", "8001010008@example.com")]
+
+
 @pytest.mark.parametrize(
     "number",
     [
@@ -319,6 +347,14 @@ def test_phone_negatives_include_bare_years() -> None:
     assert scan("ext 1234") == []
 
 
+def test_phone_stops_at_newline_and_rejects_dotted_numbers() -> None:
+    assert hits("ул. Шипка 14\n+359 888 123 456") == [("PHONE_NUMBER", "+359 888 123 456")]
+    assert hits("+359 888 123 456\n1000 София") == [("PHONE_NUMBER", "+359 888 123 456")]
+    assert scan("p = 0.12345678") == []
+    assert scan("01.02.2026 14:30") == []
+    assert scan("Sofia +42.6977082") == []
+
+
 def test_cyrillic_context_keeps_egn_and_phone() -> None:
     text = "Пациент ЕГН 8001010008, тел. 0888123456."
     assert hits(text) == [("BG_EGN", "8001010008"), ("PHONE_NUMBER", "0888123456")]
@@ -338,6 +374,10 @@ def test_ip_positives(ip: str) -> None:
 )
 def test_ip_negatives(text: str) -> None:
     assert scan(text) == []
+
+
+def test_bare_unspecified_ipv6_is_not_an_address() -> None:
+    assert scan("foo :: bar") == []
 
 
 def test_sentence_final_ip_keeps_the_address() -> None:
