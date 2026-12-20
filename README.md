@@ -36,9 +36,61 @@ plugins:
         rehydrate_allowlist_tools: []
 ```
 
-`rehydrate_allowlist_tools` is default-deny. Leave it empty so a cloud model cannot use a tool call to expand a `[CLASS_N]` placeholder back into the original value.
+`rehydrate_allowlist_tools` is default-deny. Leave it empty so a cloud model cannot use a tool call to expand a `[CLASS_N]` placeholder back into the original value. `hermes eu-pii tools` names which tools the advisor will accept.
 
-When Hermes is running with `plugins.isolation: host` it skips plugin CLI registration. The same commands are available as `python -m eu_pii status|fetch-model|test|receipts`.
+When Hermes is running with `plugins.isolation: host` it skips plugin CLI registration. The same commands are available as `python -m eu_pii status|fetch-model|test|receipts|ui|config|vault|tools`.
+
+## Examples
+
+Six walks. Commands, the observed patient scan, and field notes: [docs/EXAMPLES.md](docs/EXAMPLES.md).
+
+### EGN and a diagnosis
+
+```bash
+hermes eu-pii test --show-masked --text 'Пациентът Иван Георгиев (ЕГН 8001010008) — диагноза инсулинозависим захарен диабет.'
+```
+
+Health data is GDPR Art. 9 (`HEALTH_DATA` → `route_local`). The name and the ЕГН are only `mask_and_forward`, and the lattice keeps the stricter verdict, so the cloud provider is not called. The original conversation is POSTed to `local_base_url`; an empty or failed local endpoint blocks. The same sentence in a tool argument is blocked, because a tool has no local chat endpoint. Observed mask: `Пациентът [PERSON_1] (ЕГН [EGN_1]) — диагноза [HEALTH_2] [HEALTH_1].`
+
+### Local file tool
+
+```bash
+hermes eu-pii tools allow write_file
+```
+
+`file` is an advisor class of `allow`, so `write_file` is accepted without `--confirm`. The cloud tool call still carries `[PERSON_1]`. `pre_tool_call` puts the real name back only for that allowlisted local tool. A tool left off the list, including every `never` tool, keeps the token. The allowlist stores the tool name `write_file`, not the toolset name `file`.
+
+### Secret in tool arguments
+
+```bash
+hermes eu-pii test --text 'export OPENAI_API_KEY=sk-live-EXAMPLE-not-a-real-key'
+```
+
+An `sk-` key is `AUTH_SECRET` / `block` (`eu_pii.secret_key.detected`). On a tool call the model sees `eu-pii blocked tool <name> (eu_pii.secret_key.detected).` That string has no key in it. The receipt records the verdict and the class count, and it does not record the secret. A secret is not masked and forwarded.
+
+### Receipts
+
+```bash
+hermes eu-pii receipts --tail 20 --verify
+```
+
+`--tail` prints the last N JSON objects (default 20). `--verify` checks the zero-PII schema and exits non-zero on a bad line. `placeholders` is an int, default 0: how many `[CLASS_N]` tokens that tool call carried. The tool advisor shows the same number as `observed`. Records still have no raw text.
+
+### Durable vault
+
+```bash
+hermes eu-pii config set persist_vault true
+```
+
+The placeholder map is then written to `vault.db` (Fernet values, key in `vault.key`, directory `0700`, files `0600`). After a restart, minted tokens such as `[PERSON_1]` and `[EGN_1]` resolve. Art. 9 scrub tokens such as `[HEALTH_1]` were not stored and stay tokens. Rows are dropped on `on_session_reset`, on `on_session_delete` (delete and archive), by the idle TTL, and by `hermes eu-pii vault purge`.
+
+### Local UI and tool advice
+
+```bash
+hermes eu-pii ui --open
+```
+
+The process binds `127.0.0.1` only and puts a per-run token in the URL. Tabs are Settings, Receipts, Vault, and Tools. Vault values stay masked until reveal. Settings saves go through `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. `hermes eu-pii tools allow <name>` refuses a `never` tool; a `review` tool needs `--confirm`.
 
 ## What it does
 
@@ -49,9 +101,9 @@ On `register(ctx)` the plugin attaches:
 | `pre_tool_call` | Scans string leaves of tool arguments. Returns nothing to allow, `modify` to mask, or `block`. `route_local` on a tool call blocks, because a tool has no local chat endpoint. |
 | `llm_request` | Scans every main-loop provider request (first turn and later tool-loop turns). On `mask_and_forward`, replaces the wire payload. On `block` or `route_local`, scrubs message text before execution. |
 | `llm_execution` | Wraps the provider call. `allow` and `mask_and_forward` call through. `block` skips the provider and returns a synthetic refusal. `route_local` skips the provider and POSTs the original conversation to `local_base_url`. |
-| `transform_llm_output` (`hold_stream=True`) | Holds the stream while rehydration is on, then restores `[CLASS_N]` placeholders in the assistant reply from the in-memory session vault. |
+| `transform_llm_output` (`hold_stream=True`) | Holds the stream while rehydration is on, then restores `[CLASS_N]` placeholders in the assistant reply from the session vault (RAM, or `vault.db` when `persist_vault` is on). |
 | `pre_auxiliary_call` | Hermes auxiliary calls (titling, compression, vision) bypass `llm_execution`. The hook scans the payload and writes a receipt so a cloud auxiliary route is visible. |
-| `on_session_end` / `on_session_reset` / `on_session_delete` | Refreshes or drops the in-memory placeholder map. The vault is not written to disk. |
+| `on_session_end` / `on_session_reset` / `on_session_delete` | `on_session_end` refreshes the idle TTL. Reset and delete drop the placeholder map. Hermes fires `on_session_delete` on delete and on archive. With `persist_vault` (default false) those deletes also remove rows from `vault.db`. |
 
 Both middleware hooks catch their own failures. Hermes would otherwise send the original payload if `llm_request` or `llm_execution` raised.
 
@@ -87,8 +139,10 @@ Settings live at `plugins.entries.eu-pii.settings` in `config.yaml`. The manifes
 | `local_model` | empty | Model id sent with that request. |
 | `local_timeout_s` | `60` | HTTP timeout for `route_local`. |
 | `rehydrate_responses` | `true` | Restore placeholders in the final reply. Holds the stream while on. |
-| `rehydrate_allowlist_tools` | `[]` | Local-only tools allowed to receive rehydrated arguments. |
+| `rehydrate_allowlist_tools` | `[]` | Local-only tools allowed to receive rehydrated arguments. Default-deny. |
 | `receipts_max_mb` | `25` | Rotate `receipts.jsonl` once it exceeds this size. |
+| `persist_vault` | `false` | When true, persist the session placeholder map to encrypted `vault.db`. Default keeps the map in memory. |
+| `tool_allowlist_overrides` | `{}` | Map of tool name to `allow`, `deny`, or `review`. Replaces that tool's curated advisor class. |
 
 Point Hermes `auxiliary` and `compression` routes at the same local endpoint if those calls must stay on-machine. `eu-pii status` warns when they point at a cloud provider. `pre_auxiliary_call` records the bypass; it does not rewrite the auxiliary request.
 
@@ -102,6 +156,20 @@ Point Hermes `auxiliary` and `compression` routes at the same local endpoint if 
 | `fetch-model [--preset NAME] [--force] [--json]` | Download the four pinned files, verify size and SHA-256, run a one-sentence smoke inference, write `manifest.verified.json`. |
 | `test (--text TEXT \| --fixture all) [--show-masked] [--json]` | Run Tier 1, Tier 2, and policy locally. Prints classes, offsets, lengths, verdict, `rule_id`, and latency. Does not append to `receipts.jsonl`. `--show-masked` prints the placeholder text. |
 | `receipts [--tail N] [--verdict NAME] [--verify] [--json]` | Read `receipts.jsonl`. `--verify` checks the zero-raw-PII schema and exits non-zero on a bad line. |
+| `ui [--port N] [--open]` | Local UI on `127.0.0.1` only, with a per-run token in the URL. `--open` opens that URL. |
+| `config show` | Print the resolved `eu-pii` settings. |
+| `config set <key> <value>` | Write one setting through `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. An allowlist write is refused when the advisor class is `never` or `deny`. |
+| `vault list` | List persisted sessions and placeholders. Values stay masked. |
+| `vault purge` | Delete every `vault.db` row and clear the in-memory maps. |
+| `tools [list]` | Advisor table: class, reason, and observed `placeholders`. |
+| `tools allow <name> [--confirm]` | Append `<name>` to `rehydrate_allowlist_tools`. Refuses `never` and `deny`. `review` requires `--confirm`. |
+| `tools disallow <name>` | Remove `<name>` from `rehydrate_allowlist_tools`. |
+
+## Local UI
+
+`hermes eu-pii ui` is a stdlib `http.server` bound to `127.0.0.1` for the life of that process. It does not listen on other interfaces. `--port N` pins the port; omit it and the command prints the port it bound. The URL includes a token minted for that run. Requests without the token are rejected.
+
+Tabs are Settings, Receipts, Vault, and Tools. Settings saves go through `hermes config set plugins.entries.eu-pii.settings.<key> <value>`. Vault values are masked until an explicit reveal. The purge button deletes persisted vault rows. Tools is the allowlist advisor: `allow` may be saved, `never` is refused, `review` needs confirmation. `observed` is the receipt `placeholders` count for that tool. The same actions exist as `hermes eu-pii config`, `vault`, and `tools`.
 
 ## Policy
 
@@ -117,15 +185,15 @@ Set `policy_path` to a YAML file with the same shape to replace the bundled poli
 | Plaintext PII/secrets in tool arguments (`web_search`, `browser_exec`, `curl` string args, MCP calls, Slack/email send tools) via `pre_tool_call`. | **Direct shell/code file reads & sockets:** `terminal` running `curl -d @.env ...` or `execute_code` opening raw sockets where the secret never appears in the tool-call argument string. |
 | Raw PII appearing inside `read_file` / `web_extract` / `terminal` **results** from reaching a cloud LLM on the next turn-loop step (`llm_request` scans all `role: "tool"` messages before wire send). | **Non-text / multimodal binary payloads:** Images (screenshots, scanned IDs/prescriptions), PDFs passed by binary URL, and audio/STT streams. |
 | GDPR Art. 9 health/biometric/political/religious text leaking to hosted APIs when mapped to `route_local` or `block`. | **Indirect / quasi-identifier re-identification:** ("the sole pediatric neurosurgeon in Gabrovo hired in May 2024") when no surface NER entity triggers `route_local`. |
-| Silent fail-open on missing ONNX weights, corrupt checksums, inference timeout, or unreachable local LLM backend. | **Prompt injection** that does not carry PII/secrets, **Hermes `safe_worker` runs** (where Hermes disables all plugins), **auxiliary calls** if operator leaves `auxiliary.*` on cloud without proxy, and **local host/root compromise** (Hermes `state.db` still stores local transcripts on the user's disk). |
+| Silent fail-open on missing ONNX weights, corrupt checksums, inference timeout, or unreachable local LLM backend. | **Prompt injection** that does not carry PII/secrets, **Hermes `safe_worker` runs** (where Hermes disables all plugins), **auxiliary calls** if operator leaves `auxiliary.*` on cloud without proxy, and **local host/root compromise** (Hermes `state.db` still stores local transcripts on the user's disk; opt-in `vault.db` is this plugin's at-rest PII store). |
 
 ## Receipts
 
 Each evaluated call appends one JSON object to `<HERMES_HOME>/plugin-data/eu-pii/receipts.jsonl` (directory mode `0700`, file mode `0600`). The only keys are:
 
-`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`.
+`ts`, `receipt_id`, `rule_id`, `verdict`, `entity_classes`, `payload_sha256`, `model_rev`, `policy_version`, `profile`, `tool_name`, `latency_ms`, `placeholders`.
 
-`entity_classes` is a map of class name to integer count. The record has no raw text, no offsets, and no placeholder table.
+`entity_classes` is a map of class name to integer count. The record has no raw text, no offsets, and no placeholder table. `placeholders` is an integer, default 0: how many `[CLASS_N]` tokens that tool call carried. Chat receipts stay at 0. The tool advisor shows the figure as `observed`.
 
 `payload_sha256` is HMAC-SHA256 of the canonical outbound payload, keyed with `receipt_hmac.key` (32 random bytes, mode `0600`, created once on first write, never logged). The salt is what stops a receipt from being a rainbow table for a short national id. To rotate the key, stop the process, remove `receipt_hmac.key`, and let the next write create a new one. Receipts written under the old key will not match a replay that uses the new key.
 
@@ -177,8 +245,12 @@ The gates are the DESIGN §7.2 values, **re-baselined in v0.1.0 on the measured 
 - `receipt_hmac.key` — the per-install 32-byte HMAC key
 - `models/<revision>/` — the four verified model files for the pinned revision (`config.json`, `tokenizer_config.json`, `tokenizer.json`, `model_quantized.onnx`)
 - `manifest.verified.json` — the preset, revision, and the digests that were checked
+- `vault.db` — only when `persist_vault` is true. SQLite file of the session placeholder map. Values are Fernet ciphertext. This is the at-rest PII store. Receipts stay zero-PII.
+- `vault.key` — the Fernet key for `vault.db`, mode `0600`, created when persistence is on
 
-The in-memory placeholder vault is not serialized.
+With `persist_vault` left false (the default), the placeholder map stays in process memory and these two files are not written.
+
+**What it listens on.** `hermes eu-pii ui` binds `127.0.0.1` for that process, with a per-run token in the URL. It is not a third outbound path. Anyone who can open the printed URL on that machine can reveal vault values while the process is running.
 
 **What it sends.** Two network paths, and only those:
 
@@ -202,6 +274,12 @@ Unset `PYTHONPATH` when a Hermes process has exported another interpreter's site
 
 `EU_PII_MODEL_DIR` overrides the model directory (default `<HERMES_HOME>/plugin-data/eu-pii/models/ce15d8ff8bf2` for `bardsai-v1`).
 
-License: Apache-2.0 (`LICENSE`).
+## License — why Apache-2.0
 
-Spec: [`docs/DESIGN-v0.1.md`](docs/DESIGN-v0.1.md). Measured model facts: [`docs/STEP1-VERIFICATION.md`](docs/STEP1-VERIFICATION.md). Catalog template: [`docs/plugin-catalog-entry.yaml`](docs/plugin-catalog-entry.yaml).
+This plugin is Apache-2.0 (`LICENSE`).
+
+Apache-2.0 is a permissive licence with no copyleft, so a company can ship the plugin inside a product. It includes an express patent grant. The MIT licence has no patent grant.
+
+The upstream model repo [`bardsai/eu-pii-anonimization-multilang`](https://huggingface.co/bardsai/eu-pii-anonimization-multilang) is Apache-2.0 (Hugging Face Hub metadata `license:apache-2.0`). The Hermes Agent runtime is MIT: its `LICENSE` file is "MIT License, Copyright (c) 2025 Nous Research". Both licences are permissive. A plugin is separate code from the runtime, and MIT and Apache-2.0 can be used together. The plugin catalog expects a standard OSI licence and a `LICENSE` file in the repository.
+
+Spec: [`docs/DESIGN-v0.1.md`](docs/DESIGN-v0.1.md). Examples: [`docs/EXAMPLES.md`](docs/EXAMPLES.md). Measured model facts: [`docs/STEP1-VERIFICATION.md`](docs/STEP1-VERIFICATION.md). Catalog template: [`docs/plugin-catalog-entry.yaml`](docs/plugin-catalog-entry.yaml).
