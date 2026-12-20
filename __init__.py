@@ -69,6 +69,7 @@ from .gate import (
 )
 from .onnx_ner import OnnxNerDetector, model_dir
 from .receipts import ReceiptWriter, receipt_problems
+from .vocab import Action
 # Provider payloads, synthetic refusals, and the local-chat mapping.
 from .transports import (
     synthetic_refusal,
@@ -87,7 +88,11 @@ logger = logging.getLogger("eu_pii")
 _SOURCE = "eu-pii"
 _REDACTED = "[eu-pii]"
 _MAX_DECISIONS = 256
-_MAX_LEAF_DECISIONS = 512
+# Per session, not per request. A long chat walks every leaf from the start of the
+# transcript; a 512-entry LRU evicts the tail before that tail is read and the next
+# turn decides the whole history again. The cap only drops leaves that are no longer
+# in the current request.
+_MAX_LEAF_DECISIONS = 65536
 _SCAN_KEYS = ("messages", "system", "input", "instructions")
 _UNCAUGHT = (KeyboardInterrupt, SystemExit, GeneratorExit)
 _VERDICT_RANK = {"allow": 0, "mask_and_forward": 1, "route_local": 2, "block": 3}
@@ -290,17 +295,27 @@ class _DecisionCache:
 
 
 class _LeafDecisionCache:
-    """Per-session LRU of leaf decisions. A hit does not call ``gate.decide``.
+    """Per-session table of leaf decisions. A hit does not call ``gate.decide``.
 
     Placeholder numbers belong to one session, so the key is ``(session_id, sha256(text))``
-    and the bucket is dropped with the session. ``512`` entries, oldest evicted first.
+    and the bucket is dropped with the session. Leaves in the current request are
+    protected: a ``put`` may evict a leaf that has fallen out of the prompt, and it
+    does not evict one this request still has to read. That is what kept a 512-entry
+    LRU from thrashing a long transcript (walking oldest-first evicted the cached
+    tail before it was visited, so the next turn decided every leaf again).
     ``fail_closed`` results are not stored: a timeout must be allowed to try again.
+
+    The same bucket records stable ``[SECRET_N]`` tokens for secrets that were already
+    in an earlier turn. Those tokens are not vault entries.
     """
 
     def __init__(self, max_entries: int = _MAX_LEAF_DECISIONS) -> None:
         self._max = max_entries
         self._lock = threading.Lock()
         self._sessions: dict[str, OrderedDict[str, Decision]] = {}
+        self._protected: dict[str, set[str]] = {}
+        self._tokens: dict[str, dict[tuple[str, str], str]] = {}
+        self._token_counts: dict[str, dict[str, int]] = {}
 
     def get(self, session_id: str, key: str) -> Decision | None:
         with self._lock:
@@ -313,6 +328,20 @@ class _LeafDecisionCache:
             bucket.move_to_end(key)
             return decision
 
+    def protect(self, session_id: str, key: str) -> bool:
+        """Pin ``key`` for this request when it is already cached. True if it was present."""
+        with self._lock:
+            bucket = self._sessions.get(session_id)
+            if bucket is None or key not in bucket:
+                return False
+            self._protected.setdefault(session_id, set()).add(key)
+            bucket.move_to_end(key)
+            return True
+
+    def end_turn(self, session_id: str) -> None:
+        with self._lock:
+            self._protected.pop(session_id, None)
+
     def put(self, session_id: str, key: str, decision: Decision) -> None:
         if decision.fail_closed:
             return
@@ -321,18 +350,66 @@ class _LeafDecisionCache:
             if bucket is None:
                 bucket = OrderedDict()
                 self._sessions[session_id] = bucket
+            protected = self._protected.setdefault(session_id, set())
+            protected.add(key)
             bucket[key] = decision
             bucket.move_to_end(key)
             while len(bucket) > self._max > 0:
-                bucket.popitem(last=False)
+                victim = next((old for old in bucket if old not in protected), None)
+                if victim is None:
+                    break
+                del bucket[victim]
+
+    def stable_token(
+        self,
+        session_id: str,
+        prefix: str,
+        raw: str,
+        *,
+        taken: Callable[[str], bool],
+    ) -> str:
+        """Same ``[PREFIX_N]`` for ``raw`` in this session, chosen so ``taken`` is false.
+
+        ``taken`` is "the vault would rehydrate this token". The token itself is not
+        registered there.
+        """
+        with self._lock:
+            table = self._tokens.setdefault(session_id, {})
+            found = table.get((prefix, raw))
+            if found is not None:
+                return found
+            number = self._token_counts.setdefault(session_id, {}).get(prefix, 0)
+            used = set(table.values())
+        while True:
+            number += 1
+            token = f"[{prefix}_{number}]"
+            if token not in used and not taken(token):
+                break
+            if number > 1_000_000:
+                token = f"[{prefix}_{number}]"
+                break
+        with self._lock:
+            table = self._tokens.setdefault(session_id, {})
+            found = table.get((prefix, raw))
+            if found is not None:
+                return found
+            self._token_counts.setdefault(session_id, {})[prefix] = number
+            table[(prefix, raw)] = token
+            return token
 
     def drop_session(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
+            self._protected.pop(session_id, None)
+            self._tokens.pop(session_id, None)
+            self._token_counts.pop(session_id, None)
 
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
+            self._protected.clear()
+            self._tokens.clear()
+            self._token_counts.clear()
 
 
 class _Plugin:
