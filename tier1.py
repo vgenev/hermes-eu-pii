@@ -1,6 +1,9 @@
 """Tier 1: deterministic regex + checksum detection (pure Python, no model, no network).
 
-Classes detected here (DESIGN-v0.1.md §3.1). On overlap the stronger class wins:
+Classes detected here (DESIGN-v0.1.md §3.1). A span that strictly encloses another
+wins, so an IBAN or email is not replaced by a checksum hit inside it. An
+``AUTH_SECRET`` is not discarded that way: a weaker span that encloses it is
+dropped instead. Otherwise the stronger class wins on a partial overlap:
     AUTH_SECRET > PAYMENT_CARD_SECURITY > BG_EGN > BANK_ACCOUNT_IDENTIFIER >
     PAYMENT_CARD > EMAIL_ADDRESS > PHONE_NUMBER > IP_ADDRESS
 
@@ -52,8 +55,10 @@ _IBAN_HEAD_RE = re.compile(r"\b[A-Z]{2}[0-9]{2}")
 _EGN_WEIGHTS = (2, 4, 8, 5, 10, 9, 7, 3, 6)
 _EGN_RE = re.compile(r"(?<![0-9])[0-9]{10}(?![0-9])")
 
-# 13–19 digits; a single separator (space or hyphen) may sit between digits.
-_CARD_RE = re.compile(r"(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])(?![ -][0-9])")
+# 13+ digits, groups split by one space or hyphen. ``_find_cards`` peels a
+# trailing expiry or CVV so those digits are not swallowed into the PAN.
+_CARD_RUN_RE = re.compile(r"(?<![0-9])[0-9](?:[0-9]|[ -][0-9]){12,}")
+_EXPIRY_AFTER_RE = re.compile(r"/[0-9]{2}(?:[0-9]{2})?(?![0-9])")
 
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+\-])"
@@ -64,19 +69,34 @@ _EMAIL_RE = re.compile(
     r"(?![A-Za-z0-9\-])"
 )
 
-# International (+ / 00), Bulgarian national (0… / 08… / 02…), E.164-length digit runs.
+# Spaces and hyphens only: newline, "." and "/" are not separators and do not join
+# a phone to the previous or next line. Groups stay a realistic length — BG mobile
+# 08X (10 digits), Sofia 02 (9), international +CC / 00 with 2–4 digit groups.
+# Parentheses wrap one NANP group, as in "+1 (202) 555-0199".
 _PHONE_RE = re.compile(
-    r"(?<![A-Za-z0-9.+])(?<![0-9][\s.\-()/])(?:"
-    r"\+(?:[\s.\-()/]*[0-9]){8,15}"
-    r"|00(?:[\s.\-()/]*[0-9]){8,13}"
-    r"|0(?:[\s.\-()/]*[0-9]){8,9}"
-    r")(?![0-9])(?![\s.\-()/]+[0-9])"
+    r"(?<![A-Za-z0-9.+])"
+    r"(?<![0-9][ .\-/()])"
+    r"(?:"
+    r"\+[0-9]{8,15}"
+    r"|\+[0-9]{1,3}(?:[ \-]\([0-9]{2,4}\)|[ \-][0-9]{2,4}){2,5}"
+    r"|00[0-9]{8,13}"
+    r"|08[0-9]{8}"
+    r"|08[0-9]{2}[ \-][0-9]{3}[ \-][0-9]{3}"
+    r"|08[0-9][ \-][0-9]{3}[ \-][0-9]{4}"
+    r"|02[0-9]{7}"
+    r"|02[ \-][0-9]{3}[ \-][0-9]{4}"
+    r")"
+    r"(?![0-9])"
+    r"(?![ .\-/]+[0-9])"
 )
 
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
 _IPV4_RE = re.compile(rf"(?<![0-9.])(?:{_OCTET}\.){{3}}{_OCTET}(?![0-9])(?!\.[0-9])")
+# ``(?!::(?![0-9A-Fa-f:.]))`` rejects the bare unspecified address ``::`` (two empty
+# groups). A real address still needs an explicit hex group, so ``::1`` matches.
 _IPV6_RE = re.compile(
     r"(?<![A-Za-z0-9:])"
+    r"(?!::(?![0-9A-Fa-f:.]))"
     r"(?:[0-9A-Fa-f]{0,4}:){2,7}"
     r"(?:[0-9A-Fa-f]{0,4}|(?:[0-9]{1,3}\.){3}[0-9]{1,3})"
     r"(?![A-Za-z0-9:])(?!\.[0-9A-Fa-f])"
@@ -126,9 +146,10 @@ _CVV_RE = re.compile(
 def find_spans(text: str) -> list[DetectedSpan]:
     """Return every Tier-1 span in ``text``, sorted by ``(start, end)``.
 
-    Every returned span carries ``tier=1`` and ``confidence=1.0``. Spans returned by this
-    function must not overlap one another: when a generic pattern (email, phone, IP) lands
-    inside a stronger match (secret/JWT/card/IBAN/EGN), only the stronger span survives.
+    Every returned span carries ``tier=1`` and ``confidence=1.0``. Spans do not overlap.
+    A span that strictly contains another is kept, so the characters around an inner
+    hit are not left in the clear. An ``AUTH_SECRET`` keeps that priority even when a
+    weaker pattern encloses it. Any other partial overlap keeps the stronger class.
     """
     if not text:
         return []
@@ -219,7 +240,49 @@ def _overlaps_ranges(start: int, end: int, ranges: list[tuple[int, int]]) -> boo
 
 
 def _resolve(spans: list[DetectedSpan]) -> list[DetectedSpan]:
-    ordered = sorted(spans, key=lambda span: (_PRIORITY[span.entity_class], span.start, -span.length))
+    # Enclosing span wins even when the inner class ranks higher (EGN inside an
+    # IBAN or an email). A weaker span that encloses an AUTH_SECRET is dropped
+    # instead, and a secret inside another secret keeps the outer one (PEM block
+    # over its header). Priority then applies only to partial overlaps.
+    count = len(spans)
+    if count == 0:
+        return []
+    starts = [span.start for span in spans]
+    ends = [span.end for span in spans]
+    classes = [span.entity_class for span in spans]
+    drop = bytearray(count)
+    for i in range(count):
+        if classes[i] == "AUTH_SECRET":
+            continue
+        i_start = starts[i]
+        i_end = ends[i]
+        i_len = i_end - i_start
+        for j in range(count):
+            if (
+                classes[j] == "AUTH_SECRET"
+                and i_start <= starts[j]
+                and ends[j] <= i_end
+                and i_len > ends[j] - starts[j]
+            ):
+                drop[i] = 1
+                break
+    for i in range(count):
+        if drop[i]:
+            continue
+        i_start = starts[i]
+        i_end = ends[i]
+        i_len = i_end - i_start
+        i_secret = classes[i] == "AUTH_SECRET"
+        for j in range(count):
+            if i == j or drop[j]:
+                continue
+            if starts[j] <= i_start and i_end <= ends[j] and ends[j] - starts[j] > i_len:
+                if i_secret and classes[j] != "AUTH_SECRET":
+                    continue
+                drop[i] = 1
+                break
+    unwrapped = [spans[i] for i in range(count) if not drop[i]]
+    ordered = sorted(unwrapped, key=lambda span: (_PRIORITY[span.entity_class], span.start, -span.length))
     kept: list[DetectedSpan] = []
     for span in ordered:
         if any(span.overlaps(prev) for prev in kept):
@@ -303,17 +366,72 @@ def _find_ibans(text: str) -> list[DetectedSpan]:
     return found
 
 
+def _split_card_run(raw: str) -> tuple[list[str], list[str]]:
+    groups: list[str] = []
+    seps: list[str] = []
+    start = 0
+    for index, ch in enumerate(raw):
+        if ch in " -":
+            groups.append(raw[start:index])
+            seps.append(ch)
+            start = index + 1
+    groups.append(raw[start:])
+    return groups, seps
+
+
+def _is_payment_card(groups: list[str], seps: list[str]) -> bool:
+    """Uniform separator, not a constant-digit run, Luhn over 13–19 digits."""
+    if len(set(seps)) > 1:
+        return False
+    digits = "".join(groups)
+    if len(set(digits)) <= 1:
+        return False
+    return luhn_valid(digits)
+
+
+def _card_width(groups: list[str], seps: list[str]) -> int:
+    return sum(len(group) for group in groups) + len(seps)
+
+
+def _cvv_tail(groups: list[str]) -> bool:
+    """A 3-digit CSC, or a 4-digit Amex CSC after a 15-digit PAN.
+
+    A trailing group of four is left alone on a 16-digit prefix so a longer
+    group-of-four id is not trimmed into a Luhn hit.
+    """
+    if len(groups) < 2:
+        return False
+    tail = len(groups[-1])
+    if tail == 3:
+        return True
+    if tail == 4:
+        return sum(len(group) for group in groups[:-1]) == 15
+    return False
+
+
 def _find_cards(text: str) -> list[DetectedSpan]:
     found: list[DetectedSpan] = []
-    for match in _CARD_RE.finditer(text):
-        raw = match.group()
-        separators = {ch for ch in raw if ch in " -"}
-        if len(separators) > 1:
+    for match in _CARD_RUN_RE.finditer(text):
+        groups, seps = _split_card_run(match.group())
+        use_groups, use_seps = groups, seps
+        expiry = (
+            len(groups) >= 2
+            and len(groups[-1]) == 2
+            and _EXPIRY_AFTER_RE.match(text, match.end()) is not None
+        )
+        whole_ok = _is_payment_card(groups, seps)
+        # Drop a slash-expiry even if the extended digits happen to pass Luhn.
+        # Drop a CVV only when the whole run is not itself a PAN.
+        if len(groups) >= 2 and (expiry or (_cvv_tail(groups) and not whole_ok)):
+            prefix_groups, prefix_seps = groups[:-1], seps[:-1]
+            if _is_payment_card(prefix_groups, prefix_seps):
+                use_groups, use_seps = prefix_groups, prefix_seps
+            elif not whole_ok:
+                continue
+        elif not whole_ok:
             continue
-        digits = raw.replace(" ", "").replace("-", "")
-        if len(set(digits)) == 1 or not luhn_valid(digits):
-            continue
-        found.append(_hit(match.start(), match.end(), "PAYMENT_CARD"))
+        end = match.start() + _card_width(use_groups, use_seps)
+        found.append(_hit(match.start(), end, "PAYMENT_CARD"))
     return found
 
 
@@ -322,7 +440,13 @@ def _find_emails(text: str) -> list[DetectedSpan]:
 
 
 def _find_phones(text: str) -> list[DetectedSpan]:
-    return [_hit(m.start(), m.end(), "PHONE_NUMBER") for m in _PHONE_RE.finditer(text)]
+    found: list[DetectedSpan] = []
+    for match in _PHONE_RE.finditer(text):
+        digits = sum(ch.isdecimal() for ch in match.group())
+        if not 8 <= digits <= 15:
+            continue
+        found.append(_hit(match.start(), match.end(), "PHONE_NUMBER"))
+    return found
 
 
 def _is_ip(token: str) -> bool:
@@ -335,8 +459,13 @@ def _is_ip(token: str) -> bool:
 
 def _find_ips(text: str) -> list[DetectedSpan]:
     found: list[DetectedSpan] = []
-    for regex in (_IPV4_RE, _IPV6_RE):
-        for match in regex.finditer(text):
-            if _is_ip(match.group()):
-                found.append(_hit(match.start(), match.end(), "IP_ADDRESS"))
+    for match in _IPV4_RE.finditer(text):
+        if _is_ip(match.group()):
+            found.append(_hit(match.start(), match.end(), "IP_ADDRESS"))
+    for match in _IPV6_RE.finditer(text):
+        token = match.group()
+        # Bare "::" has no explicit hex group. Compressed forms ("::1") do.
+        if token == "::" or not _is_ip(token):
+            continue
+        found.append(_hit(match.start(), match.end(), "IP_ADDRESS"))
     return found
