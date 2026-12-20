@@ -32,6 +32,7 @@ RECEIPT_FIELDS: tuple[str, ...] = (
     "rule_id",
     "verdict",
     "entity_classes",
+    "placeholders",
     "payload_sha256",
     "model_rev",
     "policy_version",
@@ -88,7 +89,8 @@ def receipt_problems(record: Mapping[str, Any]) -> list[str]:
     """Return the list of schema violations for one receipt record (``[]`` == valid).
 
     Rules: only :data:`RECEIPT_FIELDS` keys; ``entity_classes`` maps ``str -> int``
-    (counts only); ``verdict`` is one of
+    (counts only); ``placeholders`` is a non-negative ``int`` (not a ``bool`` or
+    ``float``); ``verdict`` is one of
     ``allow | mask_and_forward | route_local | block | observed_aux_bypass``;
     ``latency_ms`` is a finite number greater than or equal to zero; no value anywhere
     may be a non-scalar other than ``entity_classes``.
@@ -126,6 +128,12 @@ def receipt_problems(record: Mapping[str, Any]) -> list[str]:
 
     if "entity_classes" in present and not _valid_entity_classes(record["entity_classes"]):
         problems.append("invalid field 'entity_classes'")
+
+    if "placeholders" in present:
+        count = record["placeholders"]
+        # ``bool`` is an ``int`` subclass; a placeholder tally is a non-negative integer.
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            problems.append("invalid field 'placeholders'")
 
     return problems
 
@@ -292,6 +300,7 @@ class ReceiptWriter:
         policy_version: str = "",
         latency_ms: float = 0.0,
         profile: str | None = None,
+        placeholders: int = 0,
     ) -> dict[str, Any]:
         """Append one receipt line and return the record that was written.
 
@@ -309,6 +318,7 @@ class ReceiptWriter:
                 "rule_id": rule_id,
                 "verdict": verdict,
                 "entity_classes": classes,
+                "placeholders": placeholders,
                 "payload_sha256": digest,
                 "model_rev": model_rev,
                 "policy_version": policy_version,

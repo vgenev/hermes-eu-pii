@@ -67,6 +67,10 @@ config_schema:
     type: list
     default: []
     description: "Default-deny list of local-only tools allowed to receive re-hydrated [CLASS_N] arguments."
+  tool_allowlist_overrides:
+    type: dict
+    default: {}
+    description: "Per-tool override for the allowlist advisor: {tool: allow|deny|review}."
   receipts_max_mb:
     type: integer
     default: 25

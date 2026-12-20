@@ -49,6 +49,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -82,6 +83,7 @@ _MAX_LEAF_DECISIONS = 512
 _SCAN_KEYS = ("messages", "system", "input", "instructions")
 _UNCAUGHT = (KeyboardInterrupt, SystemExit, GeneratorExit)
 _VERDICT_RANK = {"allow": 0, "mask_and_forward": 1, "route_local": 2, "block": 3}
+_PLACEHOLDER_RE = re.compile(r"\[[A-Z][A-Z0-9_]*_\d+\]")
 
 # A string under one of these keys may itself be JSON. ``json.dumps`` escapes
 # non-ASCII as ``\uXXXX``, which hides Cyrillic from the NER unless we decode first.
@@ -163,6 +165,23 @@ def _copy_with(root: Any, replacements: list[tuple[tuple[Any, ...], str]]) -> An
 
 def _json_default(obj: Any) -> str:
     return type(obj).__name__
+
+
+def _placeholder_count(payload: Any) -> int:
+    """Count ``[CLASS_N]`` tokens in the string leaves of a tool-args payload."""
+    total = 0
+    try:
+        leaves = _walk_strings(payload)
+    except Exception:
+        return 0
+    for item in leaves:
+        try:
+            text = item[1]
+        except Exception:
+            continue
+        if isinstance(text, str):
+            total += len(_PLACEHOLDER_RE.findall(text))
+    return total
 
 
 def _canonical(value: Any) -> bytes:
@@ -354,7 +373,15 @@ class _Plugin:
             fail_closed=True,
         )
 
-    def _receipt(self, decision: Decision, payload: bytes, tool_name: str, *, force: bool = False) -> None:
+    def _receipt(
+        self,
+        decision: Decision,
+        payload: bytes,
+        tool_name: str,
+        *,
+        force: bool = False,
+        placeholders: int = 0,
+    ) -> None:
         if decision.verdict == "allow" and not self.gate.log_allows and not force:
             return
         verdict = decision.verdict if decision.verdict in _VERDICT_RANK else "block"
@@ -368,6 +395,7 @@ class _Plugin:
                 model_rev=str(decision.model_rev or ""),
                 policy_version=self.gate.policy.version_string,
                 latency_ms=float(decision.latency_ms or 0.0),
+                placeholders=placeholders,
             )
         except Exception:
             logger.warning("eu-pii receipt write failed (%s)", type(tool_name).__name__ if False else tool_name)
@@ -579,10 +607,12 @@ class _Plugin:
     ) -> dict[str, Any] | None:
         """Scan string leaves of ``args``. Block wins over modify. Re-hydrate only allowlisted tools."""
         name = str(tool_name or "")
+        placeholders = 0
         try:
             if not self._enabled():
                 return None
             payload = args if isinstance(args, dict) else {}
+            placeholders = _placeholder_count(payload)
             session = str(session_id or "")
             allowlisted = name in self._allowlist()
             leaves = self._leaves(
@@ -596,15 +626,21 @@ class _Plugin:
             # Allowlisted tools are not masked. A rehydrated leaf, or a scan that would have
             # masked, is an allow: the raw value is what actually leaves.
             if allowlisted and not will_block and (rehydrated or combined.verdict != "allow"):
-                self._receipt(self._cleared(session, combined), _canonical(payload), f"tool:{name}", force=True)
+                self._receipt(
+                    self._cleared(session, combined),
+                    _canonical(payload),
+                    f"tool:{name}",
+                    force=True,
+                    placeholders=placeholders,
+                )
             elif combined.verdict != "allow":
                 receipt = combined
                 if will_block and combined.verdict != "block":
                     # Tools cannot route local; the receipt records what actually happened.
                     receipt = replace(combined, verdict="block")
-                self._receipt(receipt, _canonical(payload), f"tool:{name}")
+                self._receipt(receipt, _canonical(payload), f"tool:{name}", placeholders=placeholders)
             elif self.gate.log_allows:
-                self._receipt(combined, _canonical(payload), f"tool:{name}")
+                self._receipt(combined, _canonical(payload), f"tool:{name}", placeholders=placeholders)
             if will_block:
                 return {"action": "block", "message": _tool_block_message(name, combined.rule_id)}
             replacements: list[tuple[tuple[Any, ...], str]] = []
@@ -626,7 +662,12 @@ class _Plugin:
                 raise
             logger.warning("eu-pii pre_tool_call failed closed (%s)", type(exc).__name__)
             rule = "eu_pii.model_error.fail_closed"
-            self._receipt(self._failure(str(session_id or ""), rule), b"", f"tool:{name}")
+            self._receipt(
+                self._failure(str(session_id or ""), rule),
+                b"",
+                f"tool:{name}",
+                placeholders=placeholders,
+            )
             return {"action": "block", "message": _tool_block_message(name, rule)}
 
     def _store_failure(self, request_id: str, session_id: str, api_mode: str | None, original: Any) -> None:
@@ -964,6 +1005,17 @@ def _as_str_list(value: Any) -> list[str]:
     return []
 
 
+def _as_str_map(value: Any) -> dict[str, str]:
+    """Copy ``str -> str`` entries. A non-mapping, or non-str keys and values, are dropped."""
+    if not isinstance(value, Mapping):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key, item in value.items():
+        if isinstance(key, str) and isinstance(item, str):
+            cleaned[key] = item
+    return cleaned
+
+
 def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
     defaults = cli.SETTINGS_DEFAULTS
 
@@ -995,6 +1047,7 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
         "scan_system_prompt": _as_bool(cfg("scan_system_prompt", False), False),
         "rehydrate_responses": _as_bool(cfg("rehydrate_responses", defaults["rehydrate_responses"]), True),
         "rehydrate_allowlist_tools": _as_str_list(cfg("rehydrate_allowlist_tools", [])),
+        "tool_allowlist_overrides": _as_str_map(cfg("tool_allowlist_overrides", {})),
         "receipts_max_mb": max_mb if max_mb > 0 else int(defaults["receipts_max_mb"]),
     }
 
@@ -1043,6 +1096,7 @@ def _observed_aux_schema_ok() -> bool:
         "rule_id": "eu_pii.secret_key.detected",
         "verdict": "observed_aux_bypass",
         "entity_classes": {},
+        "placeholders": 0,
         "payload_sha256": "ab" * 32,
         "model_rev": "",
         "policy_version": "v",
