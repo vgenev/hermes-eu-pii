@@ -46,7 +46,6 @@ if __name__ == "__init__" and not __package__:
 import copy
 import json
 import logging
-import re
 import threading
 import urllib.request
 from collections import OrderedDict
@@ -69,7 +68,7 @@ _MAX_DECISIONS = 256
 _SCAN_KEYS = ("messages", "system", "input", "instructions")
 _UNCAUGHT = (KeyboardInterrupt, SystemExit, GeneratorExit)
 _VERDICT_RANK = {"allow": 0, "mask_and_forward": 1, "route_local": 2, "block": 3}
-# Protocol identifiers live on the wire beside user text. They are not secrets.
+# These keys carry protocol ids. The same spellings in user text are still scanned.
 _PROTOCOL_ID_KEYS = frozenset({
     "tool_call_id",
     "id",
@@ -80,9 +79,21 @@ _PROTOCOL_ID_KEYS = frozenset({
     "tool_use_id",
     "toolUseId",
 })
-_TEXT_KEYS = frozenset({"content", "text", "system", "instructions", "input", "arguments", "output"})
-_ARGUMENT_OBJECT_KEYS = frozenset({"arguments", "input"})
-_PROTOCOL_ID_RE = re.compile(r"^(?:call_|toolu_|fc_|msg_|resp_|rs_|ws_)[A-Za-z0-9_-]+$")
+_TEXT_KEYS = frozenset({
+    "content",
+    "text",
+    "system",
+    "instructions",
+    "input",
+    "arguments",
+    "output",
+    "thinking",
+    "reasoning_content",
+    "reasoning",
+    "json",
+})
+# Object values here are payload, not envelopes: every string leaf is scanned.
+_DEEP_KEYS = frozenset({"arguments", "input", "json"})
 _ANTHROPIC_STOP = {
     "stop": "end_turn",
     "length": "max_tokens",
@@ -187,6 +198,15 @@ class _CodexItem:
 
 
 @dataclass
+class _CodexFunctionCall:
+    type: str
+    call_id: str
+    name: str
+    arguments: str
+    status: str
+
+
+@dataclass
 class _CodexResponse:
     output: list[Any]
     status: str
@@ -256,10 +276,6 @@ def _tool_block_message(tool_name: str, rule_id: str) -> str:
     return f"eu-pii blocked tool {name} ({rule})."
 
 
-def _is_protocol_id(text: str) -> bool:
-    return _PROTOCOL_ID_RE.fullmatch(text) is not None
-
-
 def _walk_strings(value: Any, prefix: tuple[Any, ...] = ()) -> list[tuple[tuple[Any, ...], str]]:
     """String leaves of JSON-like containers, addressed by a path of dict keys / list indexes.
 
@@ -286,11 +302,12 @@ def _walk_strings(value: Any, prefix: tuple[Any, ...] = ()) -> list[tuple[tuple[
     return found
 
 
-def _argument_strings(value: Any, path: tuple[Any, ...]) -> list[tuple[tuple[Any, ...], str]]:
-    """Tool-argument leaves. Arguments are scanned; a value that is only a protocol id is not."""
+def _payload_strings(value: Any, path: tuple[Any, ...]) -> list[tuple[tuple[Any, ...], str]]:
+    """Every string leaf under a payload object. Protocol-id keys are skipped; id-shaped text is not."""
     found: list[tuple[tuple[Any, ...], str]] = []
     for leaf, text in _walk_strings(value, path):
-        if _is_protocol_id(text):
+        key = leaf[-1] if leaf else None
+        if isinstance(key, str) and key in _PROTOCOL_ID_KEYS:
             continue
         found.append((leaf, text))
     return found
@@ -299,15 +316,13 @@ def _argument_strings(value: Any, path: tuple[Any, ...]) -> list[tuple[tuple[Any
 def _llm_text_leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple[Any, ...], str]]:
     """Text-bearing strings of an outbound LLM request.
 
-    Protocol identifier fields (``id``, ``tool_call_id``, ``call_id``, …) and strings that
-    are themselves a known id shape (``call_*``, ``toolu_*``, ``fc_*``, ``msg_*``, ``resp_*``,
-    ``rs_*``, ``ws_*``) are not scanned. ``tool_calls[].function.arguments`` and object-shaped
-    ``input`` are scanned.
+    Protocol-id keys (``id``, ``tool_call_id``, ``call_id``, …) are not scanned.
+    ``signature`` and ``encrypted_content`` are opaque and stay out. ``thinking``,
+    ``reasoning_content``, ``reasoning``, and ``json`` are scanned. A user string is
+    scanned even when it is shaped like ``call_*``, ``toolu_*``, ``fc_*``, or ``ws_*``.
     """
     try:
         if isinstance(value, str):
-            if _is_protocol_id(value):
-                return []
             return [(path, value)]
         if isinstance(value, (list, tuple)):
             found: list[tuple[tuple[Any, ...], str]] = []
@@ -315,8 +330,7 @@ def _llm_text_leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple
                 child = path + (index,)
                 try:
                     if isinstance(item, str):
-                        if not _is_protocol_id(item):
-                            found.append((child, item))
+                        found.append((child, item))
                     elif isinstance(item, (list, tuple, Mapping)):
                         found.extend(_llm_text_leaves(item, child))
                 except (TypeError, ValueError, AttributeError):
@@ -334,10 +348,10 @@ def _llm_text_leaves(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[tuple
                 child = path + (key,)
                 try:
                     if isinstance(item, str):
-                        if key in _TEXT_KEYS and not _is_protocol_id(item):
+                        if key in _TEXT_KEYS:
                             found.append((child, item))
-                    elif key in _ARGUMENT_OBJECT_KEYS and isinstance(item, Mapping):
-                        found.extend(_argument_strings(item, child))
+                    elif key in _DEEP_KEYS and isinstance(item, (Mapping, list, tuple)):
+                        found.extend(_payload_strings(item, child))
                     elif isinstance(item, (list, tuple, Mapping)):
                         found.extend(_llm_text_leaves(item, child))
                 except (TypeError, ValueError, AttributeError):
@@ -431,22 +445,297 @@ class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
         raise RouteLocalError("local endpoint redirected")
 
 
-def _local_chat_body(source: Mapping[str, Any], model: str) -> dict[str, Any]:
-    """OpenAI-compatible body that keeps system, instructions, and tools."""
-    body: dict[str, Any] = {"model": model, "stream": False}
-    messages = source.get("messages")
-    if not messages:
-        messages = source.get("input")
+def _json_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value if value is not None else {}, ensure_ascii=False, default=_json_default)
+    except (TypeError, ValueError):
+        return ""
+
+
+def _flatten_text(value: Any) -> str:
+    """Text from a string, a ``{text}`` / ``{json}`` block, or a list of those."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        text = value.get("text")
+        if isinstance(text, str):
+            return text
+        if "json" in value:
+            return _json_text(value.get("json"))
+        if value.get("type") in {"text", "input_text", "output_text", "thinking"}:
+            for key in ("text", "thinking"):
+                item = value.get(key)
+                if isinstance(item, str):
+                    return item
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "\n".join(part for part in (_flatten_text(item) for item in value) if part)
+    return ""
+
+
+def _text_part(block: Mapping[str, Any]) -> dict[str, Any] | None:
+    kind = block.get("type")
+    if kind in {"text", "input_text", "output_text"} and isinstance(block.get("text"), str):
+        return {"type": "text", "text": block["text"]}
+    if kind == "thinking" and isinstance(block.get("thinking"), str):
+        return {"type": "text", "text": block["thinking"]}
+    if not kind and isinstance(block.get("text"), str) and "toolUse" not in block and "toolResult" not in block:
+        return {"type": "text", "text": block["text"]}
+    return None
+
+
+def _openai_tool_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
+    encoded = arguments if isinstance(arguments, str) else _json_text(arguments if arguments is not None else {})
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": encoded}}
+
+
+def _function_tool(name: str, description: Any = None, parameters: Any = None) -> dict[str, Any]:
+    function: dict[str, Any] = {"name": name}
+    if isinstance(description, str) and description:
+        function["description"] = description
+    if isinstance(parameters, Mapping):
+        function["parameters"] = dict(parameters)
+    return {"type": "function", "function": function}
+
+
+def _system_message(source: Mapping[str, Any]) -> dict[str, str] | None:
+    chunks: list[str] = []
+    for key in ("system", "instructions"):
+        text = _flatten_text(source.get(key)).strip()
+        if text:
+            chunks.append(text)
+    if not chunks:
+        return None
+    return {"role": "system", "content": "\n".join(chunks)}
+
+
+def _messages_from_chat(messages: Any) -> list[dict[str, Any]]:
+    if not isinstance(messages, list):
+        return []
+    kept: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, Mapping) or not isinstance(msg.get("role"), str):
+            continue
+        copied: dict[str, Any] = {"role": msg["role"]}
+        if "content" in msg:
+            copied["content"] = msg["content"]
+        for key in ("name", "tool_calls", "tool_call_id"):
+            if key in msg:
+                copied[key] = msg[key]
+        kept.append(copied)
+    return kept
+
+
+def _take_message(role: str, parts: list[dict[str, Any]], calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not parts and not calls:
+        return None
+    message: dict[str, Any] = {"role": "assistant" if calls else role, "content": list(parts) if parts else ""}
+    if calls:
+        message["tool_calls"] = list(calls)
+    parts.clear()
+    calls.clear()
+    return message
+
+
+def _tool_message(call_id: str, content: Any) -> dict[str, Any]:
+    return {"role": "tool", "tool_call_id": call_id, "content": _flatten_text(content)}
+
+
+def _messages_from_blocks(messages: Any, *, bedrock: bool) -> list[dict[str, Any]]:
+    """Anthropic content blocks, or Bedrock ``text`` / ``toolUse`` / ``toolResult``, as OpenAI messages."""
+    if not isinstance(messages, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        role = msg.get("role") if isinstance(msg.get("role"), str) else "user"
+        content = msg.get("content")
+        if isinstance(content, str):
+            out.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            continue
+        parts: list[dict[str, Any]] = []
+        calls: list[dict[str, Any]] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append({"type": "text", "text": block})
+                continue
+            if not isinstance(block, Mapping):
+                continue
+            if bedrock and isinstance(block.get("toolUse"), Mapping):
+                tool = block["toolUse"]
+                call_id = tool.get("toolUseId") if isinstance(tool.get("toolUseId"), str) else ""
+                name = tool.get("name") if isinstance(tool.get("name"), str) else ""
+                calls.append(_openai_tool_call(call_id, name, tool.get("input")))
+                continue
+            if bedrock and isinstance(block.get("toolResult"), Mapping):
+                pending = _take_message(role, parts, calls)
+                if pending is not None:
+                    out.append(pending)
+                tool = block["toolResult"]
+                call_id = tool.get("toolUseId") if isinstance(tool.get("toolUseId"), str) else ""
+                out.append(_tool_message(call_id, tool.get("content")))
+                continue
+            kind = block.get("type")
+            if not bedrock and kind == "tool_use":
+                call_id = block.get("id") if isinstance(block.get("id"), str) else ""
+                name = block.get("name") if isinstance(block.get("name"), str) else ""
+                calls.append(_openai_tool_call(call_id, name, block.get("input")))
+                continue
+            if not bedrock and kind == "tool_result":
+                pending = _take_message(role, parts, calls)
+                if pending is not None:
+                    out.append(pending)
+                call_id = block.get("tool_use_id") if isinstance(block.get("tool_use_id"), str) else ""
+                out.append(_tool_message(call_id, block.get("content")))
+                continue
+            part = _text_part(block)
+            if part is not None:
+                parts.append(part)
+        pending = _take_message(role, parts, calls)
+        if pending is not None:
+            out.append(pending)
+    return out
+
+
+def _messages_from_codex(items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    calls: list[dict[str, Any]] = []
+
+    def flush_calls() -> None:
+        if not calls:
+            return
+        out.append({"role": "assistant", "content": "", "tool_calls": list(calls)})
+        calls.clear()
+
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        kind = item.get("type")
+        if kind == "function_call":
+            call_id = item.get("call_id") if isinstance(item.get("call_id"), str) else ""
+            if not call_id and isinstance(item.get("id"), str):
+                call_id = item["id"]
+            name = item.get("name") if isinstance(item.get("name"), str) else ""
+            calls.append(_openai_tool_call(call_id, name, item.get("arguments")))
+            continue
+        if kind == "function_call_output":
+            flush_calls()
+            call_id = item.get("call_id") if isinstance(item.get("call_id"), str) else ""
+            out.append(_tool_message(call_id, item.get("output")))
+            continue
+        if kind not in {None, "message"} or not isinstance(item.get("role"), str):
+            continue
+        flush_calls()
+        content = item.get("content")
+        if isinstance(content, str):
+            out.append({"role": item["role"], "content": content})
+            continue
+        if not isinstance(content, list):
+            continue
+        parts: list[dict[str, Any]] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append({"type": "text", "text": block})
+            elif isinstance(block, Mapping):
+                part = _text_part(block)
+                if part is not None:
+                    parts.append(part)
+        if parts:
+            out.append({"role": item["role"], "content": parts})
+    flush_calls()
+    return out
+
+
+def _tools_from_openai(raw: list[Any]) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function")
+        if item.get("type") == "function" and isinstance(function, Mapping) and isinstance(function.get("name"), str):
+            tools.append({"type": "function", "function": dict(function)})
+            continue
+        name = item.get("name")
+        if isinstance(name, str) and name:
+            tools.append(_function_tool(name, item.get("description"), item.get("parameters")))
+    return tools
+
+
+def _tools_from_anthropic(raw: list[Any]) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str):
+            tools.append(_function_tool(item["name"], item.get("description"), item.get("input_schema")))
+    return tools
+
+
+def _tools_from_bedrock(raw: Any) -> list[dict[str, Any]]:
+    """Map ``toolSpec`` entries. Cache points and any other shape are left out."""
+    if not isinstance(raw, list):
+        return []
+    tools: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        spec = item.get("toolSpec")
+        if not isinstance(spec, Mapping) or not isinstance(spec.get("name"), str):
+            continue
+        schema = spec.get("inputSchema")
+        parameters = schema.get("json") if isinstance(schema, Mapping) else None
+        tools.append(
+            _function_tool(
+                spec["name"],
+                spec.get("description"),
+                parameters if isinstance(parameters, Mapping) else None,
+            )
+        )
+    return tools
+
+
+def _openai_tools(source: Mapping[str, Any], mode: str) -> list[dict[str, Any]]:
+    if mode == "bedrock_converse":
+        config = source.get("toolConfig")
+        raw = config.get("tools") if isinstance(config, Mapping) else None
+        return _tools_from_bedrock(raw)
+    raw = source.get("tools")
+    if not isinstance(raw, list):
+        return []
+    if mode == "anthropic_messages":
+        return _tools_from_anthropic(raw)
+    return _tools_from_openai(raw)
+
+
+def _openai_messages(source: Mapping[str, Any], mode: str) -> list[dict[str, Any]]:
+    if mode == "codex_responses":
+        converted = _messages_from_codex(source.get("input"))
+    elif mode == "bedrock_converse":
+        converted = _messages_from_blocks(source.get("messages"), bedrock=True)
+    elif mode == "anthropic_messages":
+        converted = _messages_from_blocks(source.get("messages"), bedrock=False)
+    else:
+        converted = _messages_from_chat(source.get("messages"))
+    system = _system_message(source)
+    if system is None:
+        return converted
+    if converted and converted[0].get("role") == "system" and converted[0].get("content") == system["content"]:
+        return converted
+    return [system, *converted]
+
+
+def _local_chat_body(source: Mapping[str, Any], model: str, mode: str = "chat_completions") -> dict[str, Any]:
+    """OpenAI chat body. System and instructions are a system message, not top-level fields."""
+    messages = _openai_messages(source, mode)
     if not messages:
         raise RouteLocalError("local route has no messages")
-    body["messages"] = messages
-    system = source.get("system")
-    if system not in (None, "", []):
-        body["system"] = system
-    instructions = source.get("instructions")
-    if instructions not in (None, "", []):
-        body["instructions"] = instructions
-    tools = source.get("tools")
+    body: dict[str, Any] = {"model": model, "stream": False, "messages": messages}
+    tools = _openai_tools(source, mode)
     if tools:
         body["tools"] = tools
     return body
@@ -458,11 +747,12 @@ def _post_local_chat(
     base_url: str,
     model: str,
     timeout_s: float,
+    mode: str = "chat_completions",
 ) -> dict[str, Any]:
     """POST the original payload to a loopback OpenAI-compatible ``/chat/completions``."""
     if not is_local_endpoint(base_url):
         raise RouteLocalError("refusing non-local endpoint")
-    payload = json.dumps(_local_chat_body(source, model), ensure_ascii=False).encode("utf-8")
+    payload = json.dumps(_local_chat_body(source, model, mode), ensure_ascii=False).encode("utf-8")
     endpoint = base_url.rstrip("/") + "/chat/completions"
     request = urllib.request.Request(
         endpoint,
@@ -580,6 +870,42 @@ def _choice_parts(payload: Mapping[str, Any]) -> tuple[str, str, list[Any], str]
     return _message_text(message.get("content")), finish, tool_calls, model if isinstance(model, str) else "eu-pii"
 
 
+def _codex_output(text: str, tool_calls: list[Any]) -> list[Any]:
+    """Codex output items: assistant text, plus one ``function_call`` per OpenAI tool call."""
+    output: list[Any] = []
+    if text or not tool_calls:
+        output.append(
+            _CodexItem(
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[_CodexPart(type="output_text", text=text)],
+            )
+        )
+    for item in tool_calls:
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function")
+        function = function if isinstance(function, Mapping) else {}
+        name = function.get("name") if isinstance(function.get("name"), str) else ""
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = _json_text(arguments if arguments is not None else {})
+        call_id = item.get("call_id") if isinstance(item.get("call_id"), str) else ""
+        if not call_id and isinstance(item.get("id"), str):
+            call_id = item["id"]
+        output.append(
+            _CodexFunctionCall(
+                type="function_call",
+                call_id=call_id,
+                name=name,
+                arguments=arguments,
+                status="completed",
+            )
+        )
+    return output
+
+
 def _completion_for_mode(payload: Mapping[str, Any], mode: str) -> Any:
     """ChatCompletion JSON → the response shape ``api_mode``'s transport validates."""
     text, finish, tool_calls, model = _choice_parts(payload)
@@ -593,14 +919,7 @@ def _completion_for_mode(payload: Mapping[str, Any], mode: str) -> Any:
         )
     if mode == "codex_responses":
         return _CodexResponse(
-            output=[
-                _CodexItem(
-                    type="message",
-                    role="assistant",
-                    status="completed",
-                    content=[_CodexPart(type="output_text", text=text)],
-                )
-            ],
+            output=_codex_output(text, tool_calls),
             status="completed",
             output_text=text,
             incomplete_details=None,
@@ -895,7 +1214,9 @@ class _Plugin:
                 if self.gate.log_allows:
                     self._receipt(combined, _canonical(original), f"llm:{mode}")
                 return None
-            self._receipt(combined, _canonical(original), f"llm:{mode}")
+            # route_local is receipted after the hop, so a failed hop is not logged as routed.
+            if combined.verdict != "route_local":
+                self._receipt(combined, _canonical(original), f"llm:{mode}")
             replacements: list[tuple[tuple[Any, ...], str]] = []
             for leaf in leaves:
                 if leaf.decision.verdict == "allow" and not leaf.decision.fail_closed:
@@ -941,13 +1262,15 @@ class _Plugin:
         if not base:
             return _unavailable()
         try:
-            payload = _post_local_chat(source, base_url=base, model=model, timeout_s=timeout)
-            return _completion_for_mode(payload, mode)
+            payload = _post_local_chat(source, base_url=base, model=model, timeout_s=timeout, mode=mode)
+            response = _completion_for_mode(payload, mode)
         except RouteLocalError:
             return _unavailable()
         except Exception:
             logger.warning("eu-pii route_local failed closed")
             return _unavailable()
+        self._receipt(decision, _canonical(source), f"llm:{mode}")
+        return response
 
     def on_llm_execution(
         self,
@@ -977,7 +1300,7 @@ class _Plugin:
                 if not callable(next_call):
                     raise RuntimeError("next_call missing")
                 return next_call(request)
-            if decision.verdict == "route_local" and not decision.fail_closed:
+            if decision.verdict == "route_local":
                 return self._route_local(decision, original_request, mode, session)
             rule = decision.rule_id or "eu_pii.model_error.fail_closed"
             return synthetic_refusal(mode, rule)
@@ -1029,7 +1352,7 @@ class _Plugin:
                 return None
             session = str(session_id or "")
             pairs = _llm_text_leaves(request_messages) if request_messages is not None else []
-            if isinstance(system_prompt, str) and system_prompt and not _is_protocol_id(system_prompt):
+            if isinstance(system_prompt, str) and system_prompt:
                 pairs.append((("system_prompt",), system_prompt))
             leaves = self._leaves(pairs, session_id=session, rehydrate=False)
             if not leaves:
