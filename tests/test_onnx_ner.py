@@ -283,6 +283,26 @@ def test_csv_health_confidence_stays_above_art9_threshold(detector: OnnxNerDetec
     assert "инсулинозависим" in covered and "захарен" in covered and "диабет" in covered, rendered
 
 
+def test_first_long_detect_after_warm_meets_default_timeout(model_dir: Path, has_model: bool) -> None:
+    """``warm()`` compiles the 512-token shape, so the first long scan stays inside 1500 ms."""
+    _need_model(has_model)
+    from tokenizers import Tokenizer
+
+    detector = OnnxNerDetector(model_dir)
+    assert detector.timeout_ms == 1500
+    detector.warm()
+    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    tokenizer.no_truncation()
+    piece = "The clinic reviewed the file and wrote a short note for the morning round. "
+    text = ""
+    while len(tokenizer.encode(text).ids) <= 512:
+        text += piece
+        assert text.count(piece) < 80
+    assert len(tokenizer.encode(text).ids) > 512
+    spans = detector.detect(text)
+    assert isinstance(spans, list)
+
+
 def test_newline_splits_person_names(detector: OnnxNerDetector) -> None:
     text = "Иван Георгиев\nМария Петрова"
     spans = detector.detect(text)
