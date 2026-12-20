@@ -76,6 +76,10 @@ config_schema:
     type: integer
     default: 25
     description: "Rotate receipts.jsonl -> receipts.jsonl.1 once file exceeds this size."
+  receipts_keep:
+    type: integer
+    default: 12
+    description: "How many rotated receipts.jsonl.N archives to keep (oldest dropped beyond this)."
   persist_vault:
     type: boolean
     default: false

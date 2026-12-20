@@ -1043,6 +1043,9 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
     if local_timeout <= 0:
         local_timeout = int(defaults["local_timeout_s"])
     max_mb = _as_int(cfg("receipts_max_mb", defaults["receipts_max_mb"]), int(defaults["receipts_max_mb"]))
+    keep = _as_int(cfg("receipts_keep", defaults.get("receipts_keep", 12)), int(defaults.get("receipts_keep", 12)))
+    if keep < 0:
+        keep = 0
     return {
         "enabled_gate": _as_bool(cfg("enabled_gate", defaults["enabled_gate"]), True),
         "policy_path": str(cfg("policy_path", defaults["policy_path"]) or ""),
@@ -1057,6 +1060,7 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
         "rehydrate_allowlist_tools": _as_str_list(cfg("rehydrate_allowlist_tools", [])),
         "tool_allowlist_overrides": _as_str_map(cfg("tool_allowlist_overrides", {})),
         "receipts_max_mb": max_mb if max_mb > 0 else int(defaults["receipts_max_mb"]),
+        "receipts_keep": keep,
         "persist_vault": _as_bool(cfg("persist_vault", False), False),
     }
 
@@ -1147,7 +1151,11 @@ def _install_fail_closed(ctx: Any, settings: dict[str, Any]) -> None:
         max_mb = int(armed.get("receipts_max_mb") or cli.SETTINGS_DEFAULTS["receipts_max_mb"])
     except (TypeError, ValueError):
         max_mb = int(cli.SETTINGS_DEFAULTS["receipts_max_mb"])
-    receipts = ReceiptWriter(max_mb=max_mb, profile=_active_profile())
+    try:
+        keep = int(armed.get("receipts_keep", cli.SETTINGS_DEFAULTS.get("receipts_keep", 12)))
+    except (TypeError, ValueError):
+        keep = int(cli.SETTINGS_DEFAULTS.get("receipts_keep", 12))
+    receipts = ReceiptWriter(max_mb=max_mb, keep=keep, profile=_active_profile())
     plugin = _Plugin(settings=armed, gate=_FailClosedGate(), vault=SessionVault(), receipts=receipts)
     _STATE = plugin
     plugin.attach(ctx)
@@ -1189,7 +1197,11 @@ def register(ctx: Any) -> None:
             vault=vault,
             fail_mode=settings["fail_mode"],
         )
-        receipts = ReceiptWriter(max_mb=settings["receipts_max_mb"], profile=_active_profile())
+        receipts = ReceiptWriter(
+            max_mb=settings["receipts_max_mb"],
+            keep=int(settings.get("receipts_keep", cli.SETTINGS_DEFAULTS.get("receipts_keep", 12))),
+            profile=_active_profile(),
+        )
         plugin = _Plugin(settings=settings, gate=gate, vault=vault, receipts=receipts)
         _STATE = plugin
         plugin.attach(ctx)
