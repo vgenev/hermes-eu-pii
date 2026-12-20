@@ -403,10 +403,12 @@ def test_transform_llm_output_rehydrates_when_enabled(boot) -> None:
 def test_block_receipt_has_secret_rule_and_no_raw_secret(boot, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx, plugin = boot()
     _silence_ner(plugin, monkeypatch)
+    # A separate session: a leaf first seen in a tool call is history for a later
+    # llm_request on the SAME session and would be masked instead of blocked.
     blocked = ctx.hooks["pre_tool_call"](
         tool_name="web_search",
         args={"query": f"paste {SECRET}"},
-        session_id="secret",
+        session_id="secret-hook",
     )
     assert blocked["action"] == "block"
     _rewritten, seen, result = _llm(ctx, text=f"paste {SECRET}", session_id="secret", request_id="secret-1")

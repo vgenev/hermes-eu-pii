@@ -333,7 +333,7 @@ def test_policy_digest_thresholds_and_defaults(tmp_path) -> None:
     assert policy.version_string == f"eu-pii-default-0.1.0@sha256:{digest[:8]}"
     assert re.fullmatch(r"eu-pii-default-0\.1\.0@sha256:[0-9a-f]{8}", policy.version_string)
     assert policy.threshold_for("HEALTH_DATA") == 0.50
-    assert policy.threshold_for("PERSON_NAME") == 0.65
+    assert policy.threshold_for("PERSON_NAME") == 0.90
     assert policy.fail_mode == "block"
     assert policy.log_allows is False
     health = policy.rule_for("HEALTH_DATA")
@@ -345,7 +345,7 @@ def test_policy_digest_thresholds_and_defaults(tmp_path) -> None:
     assert unmapped.rule_id == "eu_pii.unmapped_entity.detected"
     assert unmapped.placeholder == "NOT_A_REAL_CLASS"
     assert policy.action_for("NOT_A_REAL_CLASS") == Action.MASK_AND_FORWARD
-    assert policy.threshold_for("NOT_A_REAL_CLASS") == 0.65
+    assert policy.threshold_for("NOT_A_REAL_CLASS") == 0.90
     weird = policy.rule_for("weird class!")
     assert weird.placeholder == "WEIRD_CLASS"
     assert re.fullmatch(r"[A-Z][A-Z0-9_]{1,31}", weird.placeholder)
@@ -498,7 +498,9 @@ def test_threshold_and_placeholder_immunity() -> None:
     low = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.10, tier=2)])).scan(text)
     assert any(span.entity_class == "BG_EGN" for span in low)
     assert not any(span.entity_class == "PERSON_NAME" for span in low)
-    high = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.65, tier=2)])).scan(text)
+    mid = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.65, tier=2)])).scan(text)
+    assert not any(span.entity_class == "PERSON_NAME" for span in mid)
+    high = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.90, tier=2)])).scan(text)
     assert any(span.entity_class == "PERSON_NAME" and text[span.start : span.end] == "Ivan" for span in high)
 
     placeholder = "hello [PERSON_1] bob@example.com"

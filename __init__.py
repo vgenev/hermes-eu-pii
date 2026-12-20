@@ -51,6 +51,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -123,15 +124,20 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _decide_accepts_mint_vault(decide: Callable[..., Any]) -> bool:
-    """True when ``decide`` can take ``mint_vault`` (the sibling gate adds it)."""
+def _callable_accepts(fn: Callable[..., Any], name: str) -> bool:
+    """True when ``fn`` can take keyword ``name`` (or ``**kwargs``)."""
     try:
-        parameters = inspect.signature(decide).parameters
+        parameters = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    if "mint_vault" in parameters:
+    if name in parameters:
         return True
     return any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+
+
+def _decide_accepts_mint_vault(decide: Callable[..., Any]) -> bool:
+    """True when ``decide`` can take ``mint_vault`` (the sibling gate adds it)."""
+    return _callable_accepts(decide, "mint_vault")
 
 
 def _profile_from_data_path(path: Path) -> str:
@@ -314,6 +320,10 @@ class _LeafDecisionCache:
         self._lock = threading.Lock()
         self._sessions: dict[str, OrderedDict[str, Decision]] = {}
         self._protected: dict[str, set[str]] = {}
+        # Keys put during the request that is still being judged. A key is "seen
+        # history" only after ``end_turn``: a re-check inside the same request must
+        # return the same block, not the history downgrade.
+        self._fresh: dict[str, set[str]] = {}
         self._tokens: dict[str, dict[tuple[str, str], str]] = {}
         self._token_counts: dict[str, dict[str, int]] = {}
 
@@ -326,6 +336,9 @@ class _LeafDecisionCache:
             if decision is None:
                 return None
             bucket.move_to_end(key)
+            # This leaf is in the current request. A later ``put`` must not evict it
+            # before the walk finishes (``end_turn`` drops the pin).
+            self._protected.setdefault(session_id, set()).add(key)
             return decision
 
     def protect(self, session_id: str, key: str) -> bool:
@@ -341,6 +354,12 @@ class _LeafDecisionCache:
     def end_turn(self, session_id: str) -> None:
         with self._lock:
             self._protected.pop(session_id, None)
+            self._fresh.pop(session_id, None)
+
+    def is_fresh(self, session_id: str, key: str) -> bool:
+        """True when ``key`` was decided in the request that is still being judged."""
+        with self._lock:
+            return key in self._fresh.get(session_id, ())
 
     def put(self, session_id: str, key: str, decision: Decision) -> None:
         if decision.fail_closed:
@@ -352,6 +371,7 @@ class _LeafDecisionCache:
                 self._sessions[session_id] = bucket
             protected = self._protected.setdefault(session_id, set())
             protected.add(key)
+            self._fresh.setdefault(session_id, set()).add(key)
             bucket[key] = decision
             bucket.move_to_end(key)
             while len(bucket) > self._max > 0:
@@ -401,6 +421,7 @@ class _LeafDecisionCache:
         with self._lock:
             self._sessions.pop(session_id, None)
             self._protected.pop(session_id, None)
+            self._fresh.pop(session_id, None)
             self._tokens.pop(session_id, None)
             self._token_counts.pop(session_id, None)
 
@@ -408,6 +429,7 @@ class _LeafDecisionCache:
         with self._lock:
             self._sessions.clear()
             self._protected.clear()
+            self._fresh.clear()
             self._tokens.clear()
             self._token_counts.clear()
 
@@ -528,21 +550,155 @@ class _Plugin:
     def _scan_system_prompt(self) -> bool:
         return bool(self.settings.get("scan_system_prompt", False))
 
-    def _call_decide(self, text: str, *, session_id: str, mint_vault: bool) -> Decision:
+    def _request_deadline(self) -> float:
+        """Absolute ``perf_counter`` limit for one ``llm_request`` or tool scan.
+
+        ``ner_timeout_ms`` is the budget for the whole request. Each leaf used to
+        start its own window, so a chat summed many almost-budget scans.
+        """
+        raw = self.settings.get("ner_timeout_ms", 1500)
+        try:
+            timeout_ms = int(raw)
+        except (TypeError, ValueError):
+            timeout_ms = 1500
+        if timeout_ms <= 0:
+            timeout_ms = 1500
+        return time.perf_counter() + (timeout_ms / 1000.0)
+
+    def _timeout_decision(self, session_id: str) -> Decision:
+        """Fail closed for a leaf that would start after the request budget is gone.
+
+        Not cached: the next request may still have time. Verdict follows the gate's
+        fail mode (``block`` unless configured ``route_local``).
+        """
+        started = time.perf_counter()
+        fail = getattr(self.gate, "_fail_closed", None)
+        if callable(fail):
+            return fail(
+                "eu_pii.model_timeout.fail_closed",
+                started=started,
+                session_id=session_id,
+                model_rev=self._model_rev(),
+            )
+        return self._failure(session_id, "eu_pii.model_timeout.fail_closed")
+
+    def _mask_seen_secret(self, session_id: str, text: str, cached: Decision) -> str:
+        """Scrubbed text for a secret block that is already in the leaf cache.
+
+        A leaf whose only masking spans are ``eu_pii.secret_*`` is rebuilt with
+        ``stable_token`` so the same raw value keeps one ``[SECRET_N]``. That token
+        is not a vault entry. Mixed leaves keep the scrub the first decision already
+        produced (other classes must not be reminted).
+        """
+        fallback = cached.masked_text if isinstance(cached.masked_text, str) else text
+        policy = getattr(self.gate, "policy", None)
+        rule_for = getattr(policy, "rule_for", None)
+        action_for = getattr(policy, "action_for", None)
+        if not callable(rule_for) or not callable(action_for):
+            return fallback
+        secret_spans = []
+        for span in cached.spans:
+            try:
+                action = action_for(span.entity_class)
+                rule_id = str(rule_for(span.entity_class).rule_id)
+            except Exception:
+                return fallback
+            if action < Action.MASK_AND_FORWARD:
+                continue
+            if not rule_id.startswith("eu_pii.secret_"):
+                return fallback
+            if span.start < 0 or span.end > len(text) or span.start >= span.end:
+                return fallback
+            secret_spans.append(span)
+        if not secret_spans:
+            return fallback
+        masked = text
+
+        def _taken(token: str) -> bool:
+            return self.vault.rehydrate(session_id, token) != token
+
+        for span in sorted(secret_spans, key=lambda item: item.start, reverse=True):
+            raw = text[span.start : span.end]
+            if not raw:
+                return fallback
+            token = self.leaf_cache.stable_token(session_id, "SECRET", raw, taken=_taken)
+            masked = masked[: span.start] + token + masked[span.end :]
+        return masked
+
+    def _downgrade_seen_secret(
+        self,
+        session_id: str,
+        key: str,
+        cached: Decision,
+        *,
+        text: str | None,
+    ) -> Decision:
+        """A cached secret ``block`` becomes ``mask_and_forward`` for the rest of the session.
+
+        The first time the leaf is seen it is not in the cache, and ``AUTH_SECRET``
+        still blocks. A later request would otherwise keep refusing the whole
+        session. ``rule_id`` stays ``eu_pii.secret_key.detected`` (the policy has no
+        second id). Other blocks, including Art. 9 ``route_local``, are unchanged.
+        """
+        rule = str(cached.rule_id or "")
+        if cached.fail_closed or cached.verdict != "block" or not rule.startswith("eu_pii.secret_"):
+            return cached
+        if self.leaf_cache.is_fresh(session_id, key):
+            # Decided in this same request (a duplicate leaf, or the execution hook
+            # re-judging a request with no id): it is not history yet.
+            return cached
+        if text is None:
+            masked = cached.masked_text if isinstance(cached.masked_text, str) else ""
+        else:
+            masked = self._mask_seen_secret(session_id, text, cached)
+        downgraded = replace(cached, verdict="mask_and_forward", masked_text=masked, rule_id=rule)
+        self.leaf_cache.put(session_id, key, downgraded)
+        return downgraded
+
+    def _call_decide(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        mint_vault: bool,
+        deadline: float | None,
+    ) -> Decision:
         kwargs: dict[str, Any] = {"session_id": session_id, "tool_name": ""}
+        decide = self.gate.decide
         # The observer must not mint placeholders for text it only watches. Older gates
         # have no ``mint_vault`` parameter; passing it there would raise and fail closed.
-        if mint_vault is False and _decide_accepts_mint_vault(self.gate.decide):
+        if mint_vault is False and _decide_accepts_mint_vault(decide):
             kwargs["mint_vault"] = False
-        return self.gate.decide(text, **kwargs)
+        if deadline is not None and _callable_accepts(decide, "deadline"):
+            kwargs["deadline"] = deadline
+        return decide(text, **kwargs)
 
-    def _cached_decide(self, text: str, *, session_id: str, mint_vault: bool) -> Decision:
+    def _cached_decide(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        mint_vault: bool,
+        deadline: float | None = None,
+        downgrade: bool = True,
+    ) -> Decision:
         key = _sha256_text(text)
         if mint_vault:
             cached = self.leaf_cache.get(session_id, key)
             if cached is not None:
-                return cached
-        decision = self._call_decide(text, session_id=session_id, mint_vault=mint_vault)
+                if not downgrade:
+                    return cached
+                return self._downgrade_seen_secret(session_id, key, cached, text=text)
+        # Past the request budget, do not start another leaf. The in-flight scan is
+        # the detector's job; this stops the next one from running a second budget.
+        if deadline is not None and time.perf_counter() >= deadline:
+            return self._timeout_decision(session_id)
+        decision = self._call_decide(
+            text,
+            session_id=session_id,
+            mint_vault=mint_vault,
+            deadline=deadline,
+        )
         if mint_vault:
             self.leaf_cache.put(session_id, key, decision)
         return decision
@@ -553,6 +709,8 @@ class _Plugin:
         *,
         session_id: str,
         mint_vault: bool,
+        deadline: float | None = None,
+        downgrade: bool = True,
     ) -> tuple[Any, list[Decision]]:
         """Mask nested ``\\u`` JSON strings. Plain strings stay for the parent document scan.
 
@@ -564,12 +722,24 @@ class _Plugin:
             nested = _json_unicode_container(node)
             if nested is None:
                 return node, []
-            prepared, decisions = self._decode_nested_json(nested, session_id=session_id, mint_vault=mint_vault)
+            prepared, decisions = self._decode_nested_json(
+                nested,
+                session_id=session_id,
+                mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
+            )
             try:
                 encoded = json.dumps(prepared, ensure_ascii=False)
             except (TypeError, ValueError):
                 return node, decisions
-            decision = self._cached_decide(encoded, session_id=session_id, mint_vault=mint_vault)
+            decision = self._cached_decide(
+                encoded,
+                session_id=session_id,
+                mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
+            )
             decisions.append(decision)
             replacement, changed = _masked_json_text(encoded, decision)
             if changed:
@@ -583,6 +753,8 @@ class _Plugin:
                     item,
                     session_id=session_id,
                     mint_vault=mint_vault,
+                    deadline=deadline,
+                    downgrade=downgrade,
                 )
                 rewritten.append(new_item)
                 decisions.extend(item_decisions)
@@ -595,6 +767,8 @@ class _Plugin:
                     item,
                     session_id=session_id,
                     mint_vault=mint_vault,
+                    deadline=deadline,
+                    downgrade=downgrade,
                 )
                 rewritten_dict[key] = new_item
                 decisions.extend(item_decisions)
@@ -609,6 +783,8 @@ class _Plugin:
         *,
         session_id: str,
         mint_vault: bool,
+        deadline: float | None = None,
+        downgrade: bool = True,
     ) -> _Leaf | None:
         """One leaf for a ``\\u``-escaped JSON string, or ``None`` to scan ``scanned`` raw."""
         key = path[-1] if path else None
@@ -623,15 +799,31 @@ class _Plugin:
         if mint_vault:
             cached = self.leaf_cache.get(session_id, cache_key)
             if cached is not None:
+                # Spans on this decision index the decoded document, not ``scanned``.
+                # Keep the scrubbed ``masked_text``; do not reslice the escaped leaf.
+                if downgrade:
+                    cached = self._downgrade_seen_secret(session_id, cache_key, cached, text=None)
                 return _Leaf(path, text, scanned, cached)
-        prepared, decisions = self._decode_nested_json(parsed, session_id=session_id, mint_vault=mint_vault)
+        prepared, decisions = self._decode_nested_json(
+            parsed,
+            session_id=session_id,
+            mint_vault=mint_vault,
+            deadline=deadline,
+            downgrade=downgrade,
+        )
         try:
             document = json.dumps(prepared, ensure_ascii=False)
         except (TypeError, ValueError):
             return None
         # One scan of the decoded document, not of each value. Isolated values drop
         # the key context the NER uses for Art. 9 (a bare diagnosis string is an allow).
-        decision = self._cached_decide(document, session_id=session_id, mint_vault=mint_vault)
+        decision = self._cached_decide(
+            document,
+            session_id=session_id,
+            mint_vault=mint_vault,
+            deadline=deadline,
+            downgrade=downgrade,
+        )
         decisions.append(decision)
         combined = _combine(decisions, session_id=session_id)
         replacement, changed = _masked_json_text(document, decision)
@@ -652,21 +844,47 @@ class _Plugin:
         session_id: str,
         rehydrate: bool,
         mint_vault: bool = True,
+        deadline: float | None = None,
+        downgrade: bool = True,
     ) -> list[_Leaf]:
-        leaves: list[_Leaf] = []
+        prepared: list[tuple[tuple[Any, ...], str, str]] = []
         for path, text in pairs:
             scanned = self.vault.rehydrate(session_id, text) if rehydrate else text
+            prepared.append((path, text, scanned))
+        # Pin every leaf this request will read before the first miss ``put``.
+        # Walking oldest-first otherwise evicts the still-cached tail when a
+        # changed leaf in the middle misses and the cap is already full.
+        if mint_vault:
+            for path, _text, scanned in prepared:
+                self.leaf_cache.protect(session_id, _sha256_text(scanned))
+                leaf_key = path[-1] if path else None
+                if (
+                    isinstance(leaf_key, str)
+                    and leaf_key in _JSON_TEXT_KEYS
+                    and _json_unicode_container(scanned) is not None
+                ):
+                    self.leaf_cache.protect(session_id, "json:" + _sha256_text(scanned))
+        leaves: list[_Leaf] = []
+        for path, text, scanned in prepared:
             json_leaf = self._leaf_from_json_unicode(
                 path,
                 text,
                 scanned,
                 session_id=session_id,
                 mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
             )
             if json_leaf is not None:
                 leaves.append(json_leaf)
                 continue
-            decision = self._cached_decide(scanned, session_id=session_id, mint_vault=mint_vault)
+            decision = self._cached_decide(
+                scanned,
+                session_id=session_id,
+                mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
+            )
             leaves.append(_Leaf(path, text, scanned, decision))
         return leaves
 
@@ -679,9 +897,24 @@ class _Plugin:
             pairs.extend(_llm_text_leaves(current[key], (key,), scan_system_prompt=scan_system))
         return pairs
 
-    def _judge_llm(self, current: Mapping[str, Any], session_id: str) -> tuple[list[_Leaf], Decision]:
-        leaves = self._leaves(self._llm_pairs(current), session_id=session_id, rehydrate=False)
-        return leaves, _combine([leaf.decision for leaf in leaves], session_id=session_id)
+    def _judge_llm(
+        self,
+        current: Mapping[str, Any],
+        session_id: str,
+        *,
+        downgrade: bool = True,
+    ) -> tuple[list[_Leaf], Decision]:
+        try:
+            leaves = self._leaves(
+                self._llm_pairs(current),
+                session_id=session_id,
+                rehydrate=False,
+                deadline=self._request_deadline(),
+                downgrade=downgrade,
+            )
+            return leaves, _combine([leaf.decision for leaf in leaves], session_id=session_id)
+        finally:
+            self.leaf_cache.end_turn(session_id)
 
     def on_pre_tool_call(
         self,
@@ -693,17 +926,18 @@ class _Plugin:
         """Scan string leaves of ``args``. Block wins over modify. Re-hydrate only allowlisted tools."""
         name = str(tool_name or "")
         placeholders = 0
+        session = str(session_id or "")
         try:
             if not self._enabled():
                 return None
             payload = args if isinstance(args, dict) else {}
             placeholders = _placeholder_count(payload)
-            session = str(session_id or "")
             allowlisted = name in self._allowlist()
             leaves = self._leaves(
                 _walk_strings(payload),
                 session_id=session,
                 rehydrate=allowlisted,
+                deadline=self._request_deadline(),
             )
             combined = _combine([leaf.decision for leaf in leaves], session_id=session)
             will_block = bool(combined.fail_closed) or _rank(combined.verdict) >= _rank("route_local")
@@ -754,6 +988,8 @@ class _Plugin:
                 placeholders=placeholders,
             )
             return {"action": "block", "message": _tool_block_message(name, rule)}
+        finally:
+            self.leaf_cache.end_turn(session)
 
     def _store_failure(self, request_id: str, session_id: str, api_mode: str | None, original: Any) -> None:
         decision = self._failure(session_id, "eu_pii.model_error.fail_closed")
@@ -888,7 +1124,7 @@ class _Plugin:
                     source = request
                 if not isinstance(source, dict):
                     source = {}
-                decision = self._judge_llm(source, session)[1]
+                decision = self._judge_llm(source, session, downgrade=False)[1]
                 decision.original_request = source
             else:
                 decision = self.decisions.pop(request_id)
