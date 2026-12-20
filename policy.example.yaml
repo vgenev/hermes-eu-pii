@@ -1,0 +1,181 @@
+policy_version: "eu-pii-default-0.1.0"
+
+defaults:
+  unmapped_class_action: mask_and_forward
+  unmapped_rule_id: "eu_pii.unmapped_entity.detected"
+  fail_mode: block                         # block | route_local
+  log_allows: false                        # true writes receipts on clean `allow` calls too
+  thresholds:
+    default: 0.65
+    art9: 0.50                             # higher recall on GDPR Art. 9 special categories
+
+# Actions: allow | mask_and_forward | route_local | block
+rules:
+  # ── Secrets & Credentials (Hard Block — never leave machine, never mask-and-hope) ──
+  AUTH_SECRET:
+    action: block
+    placeholder: SECRET
+    rule_id: "eu_pii.secret_key.detected"
+  PAYMENT_CARD_SECURITY:
+    action: block
+    placeholder: CVV
+    rule_id: "eu_pii.payment_cvv.detected"
+
+  # ── GDPR Art. 9 Special Categories + Criminal Offences (Route Local, else Block) ──
+  HEALTH_DATA:
+    action: route_local
+    threshold_group: art9
+    placeholder: HEALTH
+    rule_id: "eu_pii.art9_health.detected"
+  BIOMETRIC_DATA:
+    action: route_local
+    threshold_group: art9
+    placeholder: BIOMETRIC
+    rule_id: "eu_pii.art9_biometric.detected"
+  ETHNIC_ORIGIN:
+    action: route_local
+    threshold_group: art9
+    placeholder: ETHNIC_ORIGIN
+    rule_id: "eu_pii.art9_ethnic_origin.detected"
+  POLITICAL_OPINION:
+    action: route_local
+    threshold_group: art9
+    placeholder: POLITICAL
+    rule_id: "eu_pii.art9_political.detected"
+  RELIGION_OR_BELIEF:
+    action: route_local
+    threshold_group: art9
+    placeholder: RELIGION
+    rule_id: "eu_pii.art9_religion.detected"
+  SEXUAL_ORIENTATION:
+    action: route_local
+    threshold_group: art9
+    placeholder: ORIENTATION
+    rule_id: "eu_pii.art9_sexual_orientation.detected"
+  TRADE_UNION_MEMBERSHIP:
+    action: route_local
+    threshold_group: art9
+    placeholder: UNION
+    rule_id: "eu_pii.art9_trade_union.detected"
+  CRIMINAL_OFFENCE_DATA:
+    action: route_local
+    threshold_group: art9
+    placeholder: CRIMINAL_RECORD
+    rule_id: "eu_pii.art10_criminal.detected"
+
+  # ── High-Risk National & Financial Identifiers (Mask & Forward by default) ──
+  BG_EGN:
+    action: mask_and_forward
+    placeholder: EGN
+    rule_id: "eu_pii.bg_egn.detected"
+  PERSON_IDENTIFIER:
+    action: mask_and_forward
+    placeholder: NATIONAL_ID
+    rule_id: "eu_pii.national_id.detected"
+  DOCUMENT_IDENTIFIER:
+    action: mask_and_forward
+    placeholder: DOC_ID
+    rule_id: "eu_pii.document_id.detected"
+  BANK_ACCOUNT_IDENTIFIER:
+    action: mask_and_forward
+    placeholder: IBAN
+    rule_id: "eu_pii.iban.detected"
+  PAYMENT_CARD:
+    action: mask_and_forward
+    placeholder: CARD
+    rule_id: "eu_pii.payment_card.detected"
+  ACCOUNT_IDENTIFIER:
+    action: mask_and_forward
+    placeholder: ACCOUNT
+    rule_id: "eu_pii.account_id.detected"
+
+  # ── Direct & Indirect Personal / Org Identifiers (Mask & Forward) ──
+  PERSON_NAME:
+    action: mask_and_forward
+    placeholder: PERSON
+    rule_id: "eu_pii.person_name.detected"
+  PROPER_NAME:
+    action: mask_and_forward
+    placeholder: NAME
+    rule_id: "eu_pii.proper_name.detected"
+  PERSON_ALIAS:
+    action: mask_and_forward
+    placeholder: ALIAS
+    rule_id: "eu_pii.person_alias.detected"
+  EMAIL_ADDRESS:
+    action: mask_and_forward
+    placeholder: EMAIL
+    rule_id: "eu_pii.email.detected"
+  PHONE_NUMBER:
+    action: mask_and_forward
+    placeholder: PHONE
+    rule_id: "eu_pii.phone.detected"
+  POSTAL_ADDRESS:
+    action: mask_and_forward
+    placeholder: ADDRESS
+    rule_id: "eu_pii.postal_address.detected"
+  GEO_LOCATION:
+    action: mask_and_forward
+    placeholder: GEO
+    rule_id: "eu_pii.geo_location.detected"
+  DATE_OF_BIRTH:
+    action: mask_and_forward
+    placeholder: DOB
+    rule_id: "eu_pii.dob.detected"
+  IP_ADDRESS:
+    action: mask_and_forward
+    placeholder: IP
+    rule_id: "eu_pii.ip_address.detected"
+  DEVICE_IDENTIFIER:
+    action: mask_and_forward
+    placeholder: DEVICE_ID
+    rule_id: "eu_pii.device_id.detected"
+  VEHICLE_IDENTIFIER:
+    action: mask_and_forward
+    placeholder: VEHICLE_ID
+    rule_id: "eu_pii.vehicle_id.detected"
+  CONTACT_HANDLE:
+    action: mask_and_forward
+    placeholder: HANDLE
+    rule_id: "eu_pii.contact_handle.detected"
+  IDENTIFYING_LINK:
+    action: mask_and_forward
+    placeholder: PRIVATE_URL
+    rule_id: "eu_pii.identifying_link.detected"
+  ORGANIZATION_NAME:
+    action: mask_and_forward
+    placeholder: ORG
+    rule_id: "eu_pii.org_name.detected"
+  ORGANIZATION_IDENTIFIER:
+    action: mask_and_forward
+    placeholder: ORG_ID
+    rule_id: "eu_pii.org_id.detected"
+
+  # ── Low-Risk Contextual Classes (Allow by default to preserve utility) ──
+  LOCATION:
+    action: allow
+    placeholder: LOCATION
+    rule_id: "eu_pii.city_country.detected"
+  FINANCIAL_AMOUNT:
+    action: allow
+    placeholder: AMOUNT
+    rule_id: "eu_pii.financial_amount.detected"
+  PERSON_ROLE_OR_TITLE:
+    action: allow
+    placeholder: ROLE
+    rule_id: "eu_pii.role_title.detected"
+  PERSON_ATTRIBUTE:
+    action: allow
+    placeholder: ATTRIBUTE
+    rule_id: "eu_pii.person_attribute.detected"
+  DOCUMENT_REFERENCE:
+    action: allow
+    placeholder: DOC_REF
+    rule_id: "eu_pii.document_reference.detected"
+
+# Reserved system fail-closed rule_ids (always emitted automatically on error):
+# - eu_pii.model_missing.fail_closed
+# - eu_pii.model_checksum_mismatch.fail_closed
+# - eu_pii.model_timeout.fail_closed
+# - eu_pii.model_error.fail_closed
+# - eu_pii.route_local_unavailable.fail_closed

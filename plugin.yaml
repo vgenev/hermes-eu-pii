@@ -1,0 +1,69 @@
+name: eu-pii
+version: "0.1.0"
+description: "Local zero-egress EU PII and secret privacy gate (INT8 ONNX + deterministic checksums, fail-closed policy, privacy-safe JSONL receipts)."
+author: "eu-pii contributors"
+license: "Apache-2.0"
+kind: standalone
+requires_hermes: ">=0.22.0"
+provides_tools: []
+provides_hooks:
+  - pre_tool_call
+  - pre_auxiliary_call
+  - transform_llm_output
+  - on_session_end
+  - on_session_reset
+  - on_session_delete
+provides_middleware:
+  - llm_request
+  - llm_execution
+requires_env: []
+python_dependencies:
+  - "onnxruntime>=1.18.0,<2.0.0"
+  - "tokenizers>=0.19.0,<1.0.0"
+  - "numpy>=1.26.0,<3.0.0"
+  - "pyyaml>=6.0,<7.0"
+config_schema:
+  enabled_gate:
+    type: boolean
+    default: true
+    description: "Master switch when plugin is enabled in profile."
+  policy_path:
+    type: string
+    default: ""
+    description: "Optional path to custom policy YAML (defaults to bundled policy.example.yaml)."
+  fail_mode:
+    type: string
+    default: "block"
+    description: "Safe fallback on model missing/timeout/error: 'block' or 'route_local'."
+  model_preset:
+    type: string
+    default: "bardsai-v1"
+    description: "Pinned HF ONNX model preset ('bardsai-v1' or 'bardsai-v3')."
+  ner_timeout_ms:
+    type: integer
+    default: 1500
+    description: "Hard wall-clock budget per ONNX scan before failing closed."
+  local_base_url:
+    type: string
+    default: ""
+    description: "Local OpenAI-compatible /v1 endpoint for route_local (loopback or explicit RFC1918 host)."
+  local_model:
+    type: string
+    default: ""
+    description: "Model ID sent to local_base_url when verdict is route_local."
+  local_timeout_s:
+    type: integer
+    default: 60
+    description: "HTTP timeout in seconds for route_local requests."
+  rehydrate_responses:
+    type: boolean
+    default: true
+    description: "Restore [CLASS_N] placeholders in final assistant replies (holds stream while active)."
+  rehydrate_allowlist_tools:
+    type: list
+    default: []
+    description: "Default-deny list of local-only tools allowed to receive re-hydrated [CLASS_N] arguments."
+  receipts_max_mb:
+    type: integer
+    default: 25
+    description: "Rotate receipts.jsonl -> receipts.jsonl.1 once file exceeds this size."
