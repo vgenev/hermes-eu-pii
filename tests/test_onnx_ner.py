@@ -163,7 +163,10 @@ def test_detect_bulgarian_sample(detector: OnnxNerDetector) -> None:
     spans = detector.detect(SAMPLE)
     rendered = [(s.entity_class, SAMPLE[s.start : s.end], s.confidence) for s in spans]
     assert any(s.entity_class == "PERSON_NAME" and SAMPLE[s.start : s.end] == "Иван Георгиев" for s in spans), rendered
-    assert any(s.entity_class == "HEALTH_DATA" and "диабет" in SAMPLE[s.start : s.end] for s in spans), rendered
+    assert any(
+        s.entity_class == "HEALTH_DATA" and SAMPLE[s.start : s.end] == "инсулинозависим захарен диабет"
+        for s in spans
+    ), rendered
     for span in spans:
         fragment = SAMPLE[span.start : span.end]
         assert fragment == _edge_clean(fragment)
@@ -236,3 +239,58 @@ def test_detect_timeout(model_dir: Path, has_model: bool) -> None:
     detector.warm()
     with pytest.raises(ModelTimeoutError):
         detector.detect(SAMPLE)
+
+
+def test_compact_json_keeps_person_and_health(detector: OnnxNerDetector) -> None:
+    text = '{"patient":"Иван Георгиев","diagnosis":"диабет"}'
+    spans = detector.detect(text)
+    rendered = [(s.entity_class, text[s.start : s.end], s.confidence) for s in spans]
+    person = [s for s in spans if s.entity_class == "PERSON_NAME"]
+    health = [s for s in spans if s.entity_class == "HEALTH_DATA"]
+    assert len(person) == 1 and text[person[0].start : person[0].end] == "Иван Георгиев", rendered
+    assert person[0].start == text.index("Иван Георгиев")
+    assert len(health) == 1 and text[health[0].start : health[0].end] == "диабет", rendered
+    assert health[0].start == text.index("диабет")
+    assert health[0].confidence >= 0.50
+    assert all(not any(ch in text[s.start : s.end] for ch in '{}"') for s in spans), rendered
+
+
+def test_markdown_bold_markers_are_not_part_of_the_span(detector: OnnxNerDetector) -> None:
+    text = "Пациент **Иван Георгиев** диагноза **диабет**"
+    spans = detector.detect(text)
+    rendered = [(s.entity_class, text[s.start : s.end], s.confidence) for s in spans]
+    assert any(s.entity_class == "PERSON_NAME" and text[s.start : s.end] == "Иван Георгиев" for s in spans), rendered
+    assert any(s.entity_class == "HEALTH_DATA" and text[s.start : s.end] == "диабет" for s in spans), rendered
+    assert all("*" not in text[s.start : s.end] for s in spans), rendered
+    assert all("Георгиев" not in text[s.start : s.end] or text[s.start : s.end] == "Иван Георгиев" for s in spans)
+
+
+def test_csv_health_confidence_stays_above_art9_threshold(detector: OnnxNerDetector) -> None:
+    text = "Иван Георгиев,8001010008,инсулинозависим захарен диабет"
+    spans = detector.detect(text)
+    rendered = [(s.entity_class, text[s.start : s.end], s.confidence) for s in spans]
+    assert any(s.entity_class == "PERSON_NAME" and text[s.start : s.end] == "Иван Георгиев" for s in spans), rendered
+    health = [s for s in spans if s.entity_class == "HEALTH_DATA"]
+    assert health, rendered
+    assert all(s.confidence >= 0.60 for s in health), rendered
+    for span in health:
+        fragment = text[span.start : span.end]
+        assert "," not in fragment
+        assert "8001010008" not in fragment
+        assert "Георгиев" not in fragment
+        assert fragment in "инсулинозависим захарен диабет"
+    covered = " ".join(text[span.start : span.end] for span in health)
+    assert "инсулинозависим" in covered and "захарен" in covered and "диабет" in covered, rendered
+
+
+def test_newline_splits_person_names(detector: OnnxNerDetector) -> None:
+    text = "Иван Георгиев\nМария Петрова"
+    spans = detector.detect(text)
+    rendered = [(s.entity_class, text[s.start : s.end], s.confidence) for s in spans]
+    names = [text[s.start : s.end] for s in spans if s.entity_class == "PERSON_NAME"]
+    assert names == ["Иван Георгиев", "Мария Петрова"], rendered
+    assert all("\n" not in text[s.start : s.end] for s in spans), rendered
+    ivan = text.index("Иван Георгиев")
+    maria = text.index("Мария Петрова")
+    assert any(s.start == ivan and s.end == ivan + len("Иван Георгиев") for s in spans)
+    assert any(s.start == maria and s.end == maria + len("Мария Петрова") for s in spans)

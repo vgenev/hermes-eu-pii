@@ -344,6 +344,70 @@ def test_default_data_dir_prefers_plugin_storage(tmp_path: Path, monkeypatch: py
     assert stat.S_IMODE(target.stat().st_mode) == 0o700
 
 
+def test_nonfinite_or_negative_latency_is_rejected(tmp_path: Path) -> None:
+    good = _write(_writer(tmp_path / "schema"))
+    for value in (float("nan"), float("inf"), float("-inf"), -1, -0.01):
+        broken = _clone(good)
+        broken["latency_ms"] = value
+        assert "invalid field 'latency_ms'" in receipt_problems(broken)
+
+    writer = _writer(tmp_path / "write")
+    _write(writer, latency_ms=1.5)
+    before = writer.path.read_text(encoding="utf-8")
+    assert '"latency_ms":1.5' in before
+    for value in (float("nan"), float("inf"), float("-inf"), -1.0):
+        with pytest.raises(ReceiptSchemaError) as excinfo:
+            _write(writer, latency_ms=value)
+        message = str(excinfo.value)
+        assert "latency_ms" in message
+        assert "NaN" not in message
+        assert "Infinity" not in message
+    assert writer.path.read_text(encoding="utf-8") == before
+    assert writer.verify() == []
+
+    planted = before.replace('"latency_ms":1.5', '"latency_ms":NaN')
+    assert "NaN" in planted
+    writer.path.write_text(planted, encoding="utf-8")
+    problems = writer.verify()
+    blob = "\n".join(problems)
+    assert any("latency_ms" in problem for problem in problems)
+    assert "NaN" not in blob
+
+    negative = before.replace('"latency_ms":1.5', '"latency_ms":-1')
+    writer.path.write_text(negative, encoding="utf-8")
+    assert any("latency_ms" in problem for problem in writer.verify())
+
+
+def test_empty_hmac_key_is_replaced_atomically(tmp_path: Path) -> None:
+    payload = b'{"text":"ok"}'
+    key_path = tmp_path / "receipt_hmac.key"
+    key_path.write_bytes(b"")
+    os.chmod(key_path, 0o600)
+
+    writer = _writer(tmp_path)
+    record = _write(writer, payload=payload)
+    key = key_path.read_bytes()
+    assert len(key) == 32
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert record["payload_sha256"] == hmac.new(key, payload, hashlib.sha256).hexdigest()
+    again = _write(writer, payload=payload)
+    assert again["payload_sha256"] == record["payload_sha256"]
+    assert list(tmp_path.glob(".receipt_hmac.key.*.tmp")) == []
+
+    short_dir = tmp_path / "short"
+    short_dir.mkdir()
+    short_key = short_dir / "receipt_hmac.key"
+    short_key.write_bytes(b"\x00" * 7)
+    os.chmod(short_key, 0o600)
+    healed = _writer(short_dir)
+    row = _write(healed, payload=payload)
+    healed_key = short_key.read_bytes()
+    assert len(healed_key) == 32
+    assert healed_key != key
+    assert row["payload_sha256"] == hmac.new(healed_key, payload, hashlib.sha256).hexdigest()
+    assert list(short_dir.glob(".receipt_hmac.key.*.tmp")) == []
+
+
 def test_default_data_dir_falls_back_to_hermes_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delitem(sys.modules, "plugins.plugin_storage", raising=False)
     monkeypatch.delitem(sys.modules, "plugins", raising=False)

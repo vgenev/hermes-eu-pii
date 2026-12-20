@@ -8,8 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import time
+import unicodedata
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,10 +96,19 @@ DEFAULT_PRESET = "bardsai-v1"
 # (and ``tests/conftest.py``) keeps the four files flat, so ``model_quantized.onnx``
 # sits next to ``tokenizer.json``. Verification accepts either layout.
 _CHUNK = 1024 * 1024  # 1 MiB streaming hash / download
-# Edge punctuation trimmed from both ends of a word (design §3.2). The Metaspace
-# mark itself is not part of the Python string; leading/trailing whitespace is
-# trimmed separately so a span never eats the separating space.
-_EDGE_PUNCT = frozenset("\u00ab\u00bb\u201e\u201c\"().,;:!?")
+# Design §3.2: a word is a maximal run outside this delimiter set. Punctuation
+# that used to sit in the same whitespace-delimited group (JSON quotes, CSV
+# commas, markdown ``*``) is not part of the word, so an ``O`` token there
+# cannot outvote the entity.
+_WORD_RE = re.compile(r"[^\s,;|\"<>()\[\]{}*^]+")
+# Edge punctuation trimmed from both ends of a word (design §3.2), plus the
+# markdown / apostrophe / closing-quote / bracket marks that otherwise stick
+# to a span. The Metaspace mark itself is not part of the Python string;
+# leading/trailing whitespace is trimmed separately so a span never eats the
+# separating space.
+_EDGE_PUNCT = frozenset("\u00ab\u00bb\u201e\u201c\u201d\"'().,;:!?[]{}<>*")
+# Merge the next word only when it begins with an I- tag: P(B-) below this.
+_I_TAG_B_MAX = 0.5
 
 
 class ModelVerificationError(RuntimeError):
@@ -274,6 +285,7 @@ class _Word:
     end: int
     entity_class: str
     vectors: list[Any]
+    begin_b: float
 
 
 def _trim_ws(text: str, start: int, end: int) -> tuple[int, int]:
@@ -292,12 +304,32 @@ def _trim_edges(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-def _gap_is_joinable(text: str, left: int, right: int) -> bool:
-    """True when *left:right* is empty or whitespace and is not a paragraph break."""
-    if right < left:
-        return False
-    gap = text[left:right]
-    return "\n\n" not in gap and all(ch.isspace() for ch in gap)
+def _is_punct_char(ch: str) -> bool:
+    """True for delimiter/edge marks and Unicode punctuation (not letters or digits)."""
+    if ch.isspace() or ch in _EDGE_PUNCT:
+        return True
+    return unicodedata.category(ch).startswith("P")
+
+
+def _content_chars(text: str, start: int, end: int) -> int:
+    return sum(1 for ch in text[start:end] if not _is_punct_char(ch))
+
+
+def _overlap_content(text: str, left: int, right: int, start: int, end: int) -> int:
+    lo = left if left > start else start
+    hi = right if right < end else end
+    if lo >= hi:
+        return 0
+    return _content_chars(text, lo, hi)
+
+
+def _word_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for match in _WORD_RE.finditer(text):
+        start, end = _trim_edges(text, match.start(), match.end())
+        if start < end:
+            spans.append((start, end))
+    return spans
 
 
 class _LabelTable:
@@ -307,6 +339,7 @@ class _LabelTable:
         o_index: int | None = None
         members: dict[str, list[int]] = {}
         order: list[str] = []
+        b_of: dict[str, int] = {}
         for idx in sorted(id2label):
             label = id2label[idx]
             if label == "O":
@@ -317,11 +350,14 @@ class _LabelTable:
                 members[name] = []
                 order.append(name)
             members[name].append(idx)
+            if label.startswith("B-"):
+                b_of[name] = idx
         if o_index is None:
             raise RuntimeError("config.json id2label has no O label")
         self.o_index = o_index
         self.classes = order
         self._columns = [members[name] for name in order]
+        self._b_index = [b_of.get(name) for name in order]
         self.n_labels = (max(id2label) + 1) if id2label else 0
 
     def pool(self, label_probs: Any) -> Any:
@@ -332,6 +368,16 @@ class _LabelTable:
         out[:, 0] = label_probs[:, self.o_index]
         for col, idxs in enumerate(self._columns, start=1):
             out[:, col] = label_probs[:, idxs].sum(axis=1)
+        return out
+
+    def begin_probs(self, label_probs: Any) -> Any:
+        """Per-token ``P(B-class)``. A class with no B- label (none today) stays 0."""
+        import numpy as np
+
+        out = np.zeros((label_probs.shape[0], len(self._b_index)), dtype=np.float64)
+        for col, idx in enumerate(self._b_index):
+            if idx is not None:
+                out[:, col] = label_probs[:, idx]
         return out
 
 
@@ -345,41 +391,55 @@ def _softmax(logits: Any) -> Any:
     return shifted
 
 
-def _decode_spans(text: str, tokens: list[tuple[int, int, Any]], classes: list[str]) -> list[DetectedSpan]:
-    """Group subwords into words, then join same-class words across plain whitespace."""
+def _decode_spans(text: str, tokens: list[tuple[int, int, Any, Any]], classes: list[str]) -> list[DetectedSpan]:
+    """Split on the §3.2 delimiter set, score each word from its content tokens, then merge.
+
+    Adjacent words of the same class join only across a single ``" "`` and only when
+    the next word begins with an ``I-`` tag (``P(B-) < 0.5``). A newline is never a join.
+    """
     import numpy as np
 
-    # tokens: whitespace-trimmed (start, end, class-prob vector) sorted by start.
-    words: list[list[tuple[int, int, Any]]] = []
-    for start, end, vec in tokens:
-        if start >= end:
+    # tokens: whitespace-trimmed (start, end, pooled class probs, per-class P(B-)).
+    words = _word_spans(text)
+    grouped: list[list[tuple[int, int, Any, Any]]] = [[] for _ in words]
+    for tok in tokens:
+        tok_start, tok_end = tok[0], tok[1]
+        if tok_start >= tok_end:
             continue
-        if words and start >= words[-1][-1][1] and not any(ch.isspace() for ch in text[words[-1][-1][1] : start]):
-            words[-1].append((start, end, vec))
-        elif words and start < words[-1][-1][1]:
-            words[-1].append((start, end, vec))
-        else:
-            words.append([(start, end, vec)])
+        best_i = -1
+        best_n = 0
+        for i, (start, end) in enumerate(words):
+            if tok_end <= start:
+                break
+            if tok_start >= end:
+                continue
+            n = _overlap_content(text, tok_start, tok_end, start, end)
+            if n > best_n:
+                best_n = n
+                best_i = i
+        if best_i >= 0:
+            grouped[best_i].append(tok)
 
     built: list[_Word] = []
-    for group in words:
-        raw_start = min(tok[0] for tok in group)
-        raw_end = max(tok[1] for tok in group)
-        start, end = _trim_edges(text, raw_start, raw_end)
-        if start >= end:
+    for (start, end), group in zip(words, grouped):
+        if not group:
             continue
-        kept = [tok for tok in group if tok[0] < end and tok[1] > start]
-        if not kept:
-            continue
-        mean = np.mean(np.stack([tok[2] for tok in kept], axis=0), axis=0)
+        mean = np.mean(np.stack([tok[2] for tok in group], axis=0), axis=0)
         cls = int(mean.argmax())
         if cls == 0:
             continue
-        built.append(_Word(start, end, classes[cls - 1], [tok[2] for tok in kept]))
+        first = min(group, key=lambda tok: (tok[0], tok[1]))
+        begin_b = float(first[3][cls - 1])
+        built.append(_Word(start, end, classes[cls - 1], [tok[2] for tok in group], begin_b))
 
     merged: list[_Word] = []
     for word in built:
-        if merged and merged[-1].entity_class == word.entity_class and _gap_is_joinable(text, merged[-1].end, word.start):
+        if (
+            merged
+            and merged[-1].entity_class == word.entity_class
+            and text[merged[-1].end : word.start] == " "
+            and word.begin_b < _I_TAG_B_MAX
+        ):
             prev = merged[-1]
             prev.end = word.end
             prev.vectors.extend(word.vectors)
@@ -614,8 +674,10 @@ class OnnxNerDetector:
             raise RuntimeError(
                 f"logits width {logits.shape[-1]} != id2label size {self._labels.n_labels}"
             )
-        pooled = self._labels.pool(_softmax(logits))
-        found: list[tuple[int, int, Any]] = []
+        probs = _softmax(logits)
+        pooled = self._labels.pool(probs)
+        begins = self._labels.begin_probs(probs)
+        found: list[tuple[int, int, Any, Any]] = []
         specials = window.special_tokens_mask
         for index, offset in enumerate(window.offsets):
             if specials[index] or window.attention_mask[index] == 0:
@@ -623,7 +685,7 @@ class OnnxNerDetector:
             start, end = int(offset[0]), int(offset[1])
             if start >= end or start < 0 or end > len(text):
                 continue
-            found.append((start, end, pooled[index]))
+            found.append((start, end, pooled[index], begins[index]))
         return found
 
 
@@ -642,30 +704,35 @@ def _raise_if_late(deadline: float, timeout_ms: int) -> None:
 
 def _spans_from_observations(
     text: str,
-    observations: list[tuple[int, int, Any]],
+    observations: list[tuple[int, int, Any, Any]],
     labels: _LabelTable,
 ) -> list[DetectedSpan]:
-    """Average class probabilities on characters shared by stride windows, then decode words."""
+    """Average class and ``P(B-)`` probabilities on characters shared by stride windows, then decode."""
     import numpy as np
 
     if not observations:
         return []
     width = 1 + len(labels.classes)
+    n_classes = len(labels.classes)
     total = np.zeros((len(text), width), dtype=np.float64)
+    b_total = np.zeros((len(text), n_classes), dtype=np.float64)
     count = np.zeros((len(text),), dtype=np.int32)
     unique: set[tuple[int, int]] = set()
-    for start, end, vec in observations:
+    for start, end, vec, bvec in observations:
         total[start:end] += vec
+        b_total[start:end] += bvec
         count[start:end] += 1
         unique.add((start, end))
-    tokens: list[tuple[int, int, Any]] = []
+    tokens: list[tuple[int, int, Any, Any]] = []
     for start, end in sorted(unique):
         covered = count[start:end]
         if covered.size == 0 or int(covered.min()) <= 0:
             continue
-        averaged = (total[start:end] / covered[:, None]).mean(axis=0)
+        weights = covered[:, None]
+        averaged = (total[start:end] / weights).mean(axis=0)
+        b_averaged = (b_total[start:end] / weights).mean(axis=0)
         trimmed_start, trimmed_end = _trim_ws(text, start, end)
         if trimmed_start >= trimmed_end:
             continue
-        tokens.append((trimmed_start, trimmed_end, averaged))
+        tokens.append((trimmed_start, trimmed_end, averaged, b_averaged))
     return _decode_spans(text, tokens, labels.classes)
