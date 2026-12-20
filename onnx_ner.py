@@ -5,6 +5,12 @@ Model artifacts and their verified digests: docs/STEP1-VERIFICATION.md.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import threading
+import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -84,6 +90,15 @@ PINNED_MODELS: dict[str, PinnedModel] = {
 
 DEFAULT_PRESET = "bardsai-v1"
 
+# Hugging Face stores the graph at ``onnx/model_quantized.onnx``. The runtime cache
+# (and ``tests/conftest.py``) keeps the four files flat, so ``model_quantized.onnx``
+# sits next to ``tokenizer.json``. Verification accepts either layout.
+_CHUNK = 1024 * 1024  # 1 MiB streaming hash / download
+# Edge punctuation trimmed from both ends of a word (design §3.2). The Metaspace
+# mark itself is not part of the Python string; leading/trailing whitespace is
+# trimmed separately so a span never eats the separating space.
+_EDGE_PUNCT = frozenset("\u00ab\u00bb\u201e\u201c\"().,;:!?")
+
 
 class ModelVerificationError(RuntimeError):
     """A pinned model file is missing, truncated, or has the wrong sha256.
@@ -102,9 +117,293 @@ class ModelTimeoutError(TimeoutError):
     """The NER scan exceeded its wall-clock budget (``timeout_ms``)."""
 
 
+def _pinned(preset: str) -> PinnedModel:
+    try:
+        return PINNED_MODELS[preset]
+    except KeyError:
+        known = ", ".join(sorted(PINNED_MODELS))
+        raise KeyError(f"unknown preset {preset!r}; known: {known}") from None
+
+
+def _revision_tag(pinned: PinnedModel) -> str:
+    return f"{pinned.repo_id}@{pinned.revision[:12]}"
+
+
+def _plugin_data_dir() -> Path:
+    try:
+        from plugins.plugin_storage import plugin_data_dir
+    except ImportError:
+        hermes_home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+        return Path(hermes_home) / "plugin-data" / "eu-pii"
+    return Path(plugin_data_dir("eu-pii"))
+
+
+def _resolve_base(base: Path | str | None) -> Path:
+    if base is not None:
+        return Path(base)
+    env = os.environ.get("EU_PII_MODEL_BASE")
+    if env:
+        return Path(env)
+    return _plugin_data_dir() / "models"
+
+
+def _candidate_paths(root: Path, rel: str) -> list[Path]:
+    primary = root / rel
+    flat = root / Path(rel).name
+    if flat == primary:
+        return [primary]
+    return [primary, flat]
+
+
+def _matching_file(root: Path, rel: str, expect_sha: str, expect_size: int) -> Path | None:
+    for cand in _candidate_paths(root, rel):
+        if not cand.is_file():
+            continue
+        size, digest = _hash_file(cand)
+        if size == expect_size and digest == expect_sha:
+            return cand
+    return None
+
+
+def _hash_file(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return str(left) == str(right)
+
+
+def _verify_root(root: Path, pinned: PinnedModel) -> dict[str, Any]:
+    """Hash the four pinned files. Never raises for a missing or corrupt model."""
+    files: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for rel, (expect_sha, expect_size) in pinned.files.items():
+        found: Path | None = None
+        for cand in _candidate_paths(root, rel):
+            if cand.is_file():
+                found = cand
+                break
+        if found is None:
+            expected = root / Path(rel).name
+            error = f"missing {expected}"
+            files[rel] = {"ok": False, "size": 0, "sha256": "", "error": error}
+            errors.append(error)
+            continue
+        try:
+            size, digest = _hash_file(found)
+        except OSError as exc:
+            error = f"checksum unreadable {found}: {exc}"
+            files[rel] = {"ok": False, "size": 0, "sha256": "", "error": error}
+            errors.append(error)
+            continue
+        if size != expect_size or digest != expect_sha:
+            error = (
+                f"checksum mismatch for {found}: size {size} != {expect_size}, "
+                f"sha256 {digest} != {expect_sha}"
+            )
+            files[rel] = {"ok": False, "size": size, "sha256": digest, "error": error}
+            errors.append(error)
+            continue
+        files[rel] = {"ok": True, "size": size, "sha256": digest, "error": None}
+    return {
+        "ok": not errors,
+        "preset": pinned.name,
+        "dir": str(root),
+        "revision": pinned.revision,
+        "files": files,
+        "errors": errors,
+    }
+
+
+def _raise_verification(report: dict[str, Any]) -> None:
+    missing = [err for err in report["errors"] if err.startswith("missing")]
+    reason = "missing" if missing else "checksum"
+    detail = "; ".join(report["errors"]) or "model verification failed"
+    raise ModelVerificationError(f"{detail} ({report['dir']})", reason=reason)
+
+
+def _write_manifest(root: Path, pinned: PinnedModel) -> None:
+    payload = {
+        "preset": pinned.name,
+        "repo_id": pinned.repo_id,
+        "revision": pinned.revision,
+        "model_rev": _revision_tag(pinned),
+        "files": {
+            rel: {"sha256": sha, "size": size} for rel, (sha, size) in pinned.files.items()
+        },
+    }
+    target = root / "manifest.verified.json"
+    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _download(url: str, dest: Path) -> None:
+    request = urllib.request.Request(url, headers={"User-Agent": "eu-pii/0.1 (fetch-model)"})
+    with urllib.request.urlopen(request) as response, dest.open("wb") as handle:
+        while True:
+            chunk = response.read(_CHUNK)
+            if not chunk:
+                break
+            handle.write(chunk)
+
+
+def _download_target(root: Path, rel: str) -> Path:
+    primary = root / rel
+    flat = root / Path(rel).name
+    if primary.exists():
+        return primary
+    if flat.exists():
+        return flat
+    return flat
+
+
+@dataclass
+class _Word:
+    start: int
+    end: int
+    entity_class: str
+    vectors: list[Any]
+
+
+def _trim_ws(text: str, start: int, end: int) -> tuple[int, int]:
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
+def _trim_edges(text: str, start: int, end: int) -> tuple[int, int]:
+    while start < end and (text[start].isspace() or text[start] in _EDGE_PUNCT):
+        start += 1
+    while end > start and (text[end - 1].isspace() or text[end - 1] in _EDGE_PUNCT):
+        end -= 1
+    return start, end
+
+
+def _gap_is_joinable(text: str, left: int, right: int) -> bool:
+    """True when *left:right* is empty or whitespace and is not a paragraph break."""
+    if right < left:
+        return False
+    gap = text[left:right]
+    return "\n\n" not in gap and all(ch.isspace() for ch in gap)
+
+
+class _LabelTable:
+    """Pooled B-/I- columns. ``B-PERSON_ALIAS`` and ``B-CONTACT_HANDLE`` have no I- label."""
+
+    def __init__(self, id2label: Mapping[int, str]) -> None:
+        o_index: int | None = None
+        members: dict[str, list[int]] = {}
+        order: list[str] = []
+        for idx in sorted(id2label):
+            label = id2label[idx]
+            if label == "O":
+                o_index = idx
+                continue
+            name = label[2:] if label.startswith(("B-", "I-")) else label
+            if name not in members:
+                members[name] = []
+                order.append(name)
+            members[name].append(idx)
+        if o_index is None:
+            raise RuntimeError("config.json id2label has no O label")
+        self.o_index = o_index
+        self.classes = order
+        self._columns = [members[name] for name in order]
+        self.n_labels = (max(id2label) + 1) if id2label else 0
+
+    def pool(self, label_probs: Any) -> Any:
+        import numpy as np
+
+        n_tokens = label_probs.shape[0]
+        out = np.empty((n_tokens, 1 + len(self._columns)), dtype=np.float64)
+        out[:, 0] = label_probs[:, self.o_index]
+        for col, idxs in enumerate(self._columns, start=1):
+            out[:, col] = label_probs[:, idxs].sum(axis=1)
+        return out
+
+
+def _softmax(logits: Any) -> Any:
+    import numpy as np
+
+    shifted = logits.astype(np.float64, copy=False)
+    shifted = shifted - shifted.max(axis=-1, keepdims=True)
+    np.exp(shifted, out=shifted)
+    shifted /= shifted.sum(axis=-1, keepdims=True)
+    return shifted
+
+
+def _decode_spans(text: str, tokens: list[tuple[int, int, Any]], classes: list[str]) -> list[DetectedSpan]:
+    """Group subwords into words, then join same-class words across plain whitespace."""
+    import numpy as np
+
+    # tokens: whitespace-trimmed (start, end, class-prob vector) sorted by start.
+    words: list[list[tuple[int, int, Any]]] = []
+    for start, end, vec in tokens:
+        if start >= end:
+            continue
+        if words and start >= words[-1][-1][1] and not any(ch.isspace() for ch in text[words[-1][-1][1] : start]):
+            words[-1].append((start, end, vec))
+        elif words and start < words[-1][-1][1]:
+            words[-1].append((start, end, vec))
+        else:
+            words.append([(start, end, vec)])
+
+    built: list[_Word] = []
+    for group in words:
+        raw_start = min(tok[0] for tok in group)
+        raw_end = max(tok[1] for tok in group)
+        start, end = _trim_edges(text, raw_start, raw_end)
+        if start >= end:
+            continue
+        kept = [tok for tok in group if tok[0] < end and tok[1] > start]
+        if not kept:
+            continue
+        mean = np.mean(np.stack([tok[2] for tok in kept], axis=0), axis=0)
+        cls = int(mean.argmax())
+        if cls == 0:
+            continue
+        built.append(_Word(start, end, classes[cls - 1], [tok[2] for tok in kept]))
+
+    merged: list[_Word] = []
+    for word in built:
+        if merged and merged[-1].entity_class == word.entity_class and _gap_is_joinable(text, merged[-1].end, word.start):
+            prev = merged[-1]
+            prev.end = word.end
+            prev.vectors.extend(word.vectors)
+        else:
+            merged.append(word)
+
+    spans: list[DetectedSpan] = []
+    for word in merged:
+        start, end = _trim_edges(text, word.start, word.end)
+        if start >= end:
+            continue
+        if text[start].isspace() or text[end - 1].isspace():
+            continue
+        mean = np.mean(np.stack(word.vectors, axis=0), axis=0)
+        cls = classes.index(word.entity_class) + 1
+        confidence = round(float(mean[cls]), 4)
+        spans.append(DetectedSpan(start, end, word.entity_class, confidence, tier=2))
+    spans.sort(key=lambda span: (span.start, span.end))
+    return spans
+
+
 def model_rev(preset: str = DEFAULT_PRESET) -> str:
     """Receipt ``model_rev`` string: ``<repo_id>@<revision[:12]>``."""
-    raise NotImplementedError
+    return _revision_tag(_pinned(preset))
 
 
 def model_dir(preset: str = DEFAULT_PRESET, *, base: Path | str | None = None) -> Path:
@@ -119,7 +418,8 @@ def model_dir(preset: str = DEFAULT_PRESET, *, base: Path | str | None = None) -
 
     The returned path is ``<base>/<revision[:12]>``.
     """
-    raise NotImplementedError
+    pinned = _pinned(preset)
+    return _resolve_base(base) / pinned.revision[:12]
 
 
 def verify_model(preset: str = DEFAULT_PRESET, *, base: Path | str | None = None) -> dict[str, Any]:
@@ -131,7 +431,7 @@ def verify_model(preset: str = DEFAULT_PRESET, *, base: Path | str | None = None
          "files": {path: {"ok": bool, "size": int, "sha256": str, "error": str | None}},
          "errors": [str, ...]}
     """
-    raise NotImplementedError
+    return _verify_root(model_dir(preset, base=base), _pinned(preset))
 
 
 def fetch_model(
@@ -151,7 +451,39 @@ def fetch_model(
     * raises :class:`ModelVerificationError` on any size/sha256 mismatch
     * returns the model directory
     """
-    raise NotImplementedError
+    pinned = _pinned(preset)
+    root = model_dir(preset, base=base)
+    root.mkdir(parents=True, exist_ok=True)
+    for rel, (expect_sha, expect_size) in pinned.files.items():
+        if not force and _matching_file(root, rel, expect_sha, expect_size) is not None:
+            if progress is not None:
+                progress(f"skip {rel}")
+            continue
+        target = _download_target(root, rel)
+        url = f"https://huggingface.co/{pinned.repo_id}/resolve/{pinned.revision}/{rel}"
+        if progress is not None:
+            progress(f"download {url}")
+        part = target.with_name(target.name + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        placed = False
+        try:
+            _download(url, part)
+            size, digest = _hash_file(part)
+            if size != expect_size or digest != expect_sha:
+                raise ModelVerificationError(
+                    f"checksum mismatch for {rel} at {part}: size {size} != {expect_size}, "
+                    f"sha256 {digest} != {expect_sha}",
+                    reason="checksum",
+                )
+            os.replace(part, target)
+            placed = True
+        finally:
+            if not placed:
+                part.unlink(missing_ok=True)
+        if progress is not None:
+            progress(f"verified {rel}")
+    _write_manifest(root, pinned)
+    return root
 
 
 class OnnxNerDetector:
@@ -180,16 +512,160 @@ class OnnxNerDetector:
         batch_size: int = 8,
         preset: str = DEFAULT_PRESET,
     ) -> None:
-        raise NotImplementedError
+        self.model_dir = Path(model_dir)
+        self.timeout_ms = timeout_ms
+        self.max_tokens = max_tokens
+        self.stride = stride
+        self.batch_size = batch_size
+        self.preset = preset
+        self._lock = threading.Lock()
+        self._session: Any = None
+        self._tokenizer: Any = None
+        self._labels: _LabelTable | None = None
+        self._input_names: tuple[str, ...] = ()
 
     @property
     def model_rev(self) -> str:
-        raise NotImplementedError
+        return _revision_tag(_pinned(self.preset))
 
     def warm(self) -> "OnnxNerDetector":
         """Load (and verify) the ONNX session; returns ``self`` for chaining."""
-        raise NotImplementedError
+        if self._session is not None:
+            return self
+        with self._lock:
+            if self._session is not None:
+                return self
+            self._load()
+        return self
+
+    def _load(self) -> None:
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        pinned = _pinned(self.preset)
+        if _same_path(self.model_dir, model_dir(self.preset)):
+            report = verify_model(self.preset)
+        else:
+            report = _verify_root(self.model_dir, pinned)
+        if not report["ok"]:
+            _raise_verification(report)
+
+        config_path = _require_file(self.model_dir, "config.json")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        id2label = {int(key): value for key, value in config["id2label"].items()}
+        labels = _LabelTable(id2label)
+        if len(id2label) != pinned.labels:
+            raise RuntimeError(
+                f"{self.preset} id2label has {len(id2label)} entries, pin says {pinned.labels}"
+            )
+
+        tokenizer = Tokenizer.from_file(str(_require_file(self.model_dir, "tokenizer.json")))
+        tokenizer.enable_truncation(max_length=self.max_tokens, stride=self.stride)
+
+        onnx_rel = next(rel for rel in pinned.files if rel.endswith(".onnx"))
+        session = ort.InferenceSession(
+            str(_require_file(self.model_dir, onnx_rel)),
+            providers=["CPUExecutionProvider"],
+        )
+        self._labels = labels
+        self._tokenizer = tokenizer
+        self._input_names = tuple(item.name for item in session.get_inputs())
+        self._session = session
 
     def detect(self, text: str) -> list[DetectedSpan]:
         """Return every Tier-2 entity span detected in ``text`` (may be empty)."""
-        raise NotImplementedError
+        self.warm()
+        if not text:
+            return []
+        assert self._session is not None and self._tokenizer is not None and self._labels is not None
+        deadline = time.perf_counter() + (self.timeout_ms / 1000.0)
+        _raise_if_late(deadline, self.timeout_ms)
+        encoding = self._tokenizer.encode(text)
+        windows = [encoding, *list(encoding.overflowing)]
+        observations: list[tuple[int, int, Any]] = []
+        step = self.batch_size if self.batch_size > 0 else 1
+        for batch_start in range(0, len(windows), step):
+            for window in windows[batch_start : batch_start + step]:
+                _raise_if_late(deadline, self.timeout_ms)
+                observations.extend(self._window_tokens(text, window))
+                _raise_if_late(deadline, self.timeout_ms)
+        spans = _spans_from_observations(text, observations, self._labels)
+        _raise_if_late(deadline, self.timeout_ms)
+        return spans
+
+    def _window_tokens(self, text: str, window: Any) -> list[tuple[int, int, Any]]:
+        import numpy as np
+
+        assert self._labels is not None and self._session is not None
+        ids = np.asarray([window.ids], dtype=np.int64)
+        mask = np.asarray([window.attention_mask], dtype=np.int64)
+        feed: dict[str, Any] = {}
+        for name in self._input_names:
+            if name == "input_ids":
+                feed[name] = ids
+            elif name == "attention_mask":
+                feed[name] = mask
+            elif name == "token_type_ids":
+                feed[name] = np.zeros((1, ids.shape[1]), dtype=np.int64)
+            else:
+                raise RuntimeError(f"unsupported ONNX input {name!r}")
+        logits = self._session.run(None, feed)[0][0]
+        if logits.shape[-1] != self._labels.n_labels:
+            raise RuntimeError(
+                f"logits width {logits.shape[-1]} != id2label size {self._labels.n_labels}"
+            )
+        pooled = self._labels.pool(_softmax(logits))
+        found: list[tuple[int, int, Any]] = []
+        specials = window.special_tokens_mask
+        for index, offset in enumerate(window.offsets):
+            if specials[index] or window.attention_mask[index] == 0:
+                continue
+            start, end = int(offset[0]), int(offset[1])
+            if start >= end or start < 0 or end > len(text):
+                continue
+            found.append((start, end, pooled[index]))
+        return found
+
+
+def _require_file(root: Path, rel: str) -> Path:
+    for cand in _candidate_paths(root, rel):
+        if cand.is_file():
+            return cand
+    expected = root / Path(rel).name
+    raise ModelVerificationError(f"missing {expected}", reason="missing")
+
+
+def _raise_if_late(deadline: float, timeout_ms: int) -> None:
+    if time.perf_counter() >= deadline:
+        raise ModelTimeoutError(f"NER scan exceeded timeout_ms={timeout_ms}")
+
+
+def _spans_from_observations(
+    text: str,
+    observations: list[tuple[int, int, Any]],
+    labels: _LabelTable,
+) -> list[DetectedSpan]:
+    """Average class probabilities on characters shared by stride windows, then decode words."""
+    import numpy as np
+
+    if not observations:
+        return []
+    width = 1 + len(labels.classes)
+    total = np.zeros((len(text), width), dtype=np.float64)
+    count = np.zeros((len(text),), dtype=np.int32)
+    unique: set[tuple[int, int]] = set()
+    for start, end, vec in observations:
+        total[start:end] += vec
+        count[start:end] += 1
+        unique.add((start, end))
+    tokens: list[tuple[int, int, Any]] = []
+    for start, end in sorted(unique):
+        covered = count[start:end]
+        if covered.size == 0 or int(covered.min()) <= 0:
+            continue
+        averaged = (total[start:end] / covered[:, None]).mean(axis=0)
+        trimmed_start, trimmed_end = _trim_ws(text, start, end)
+        if trimmed_start >= trimmed_end:
+            continue
+        tokens.append((trimmed_start, trimmed_end, averaged))
+    return _decode_spans(text, tokens, labels.classes)
