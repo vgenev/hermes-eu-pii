@@ -57,7 +57,15 @@ from typing import Any
 
 from . import cli
 from . import receipts as _receipts
-from .gate import Decision, Policy, PrivacyGate, RouteLocalError, SessionVault, is_local_endpoint
+from .gate import (
+    Decision,
+    Policy,
+    PrivacyGate,
+    RouteLocalError,
+    SessionVault,
+    is_local_endpoint,
+    vault_db_path,
+)
 from .onnx_ner import OnnxNerDetector, model_dir
 from .receipts import ReceiptWriter, receipt_problems
 # Provider payloads, synthetic refusals, and the local-chat mapping.
@@ -996,6 +1004,7 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
         "rehydrate_responses": _as_bool(cfg("rehydrate_responses", defaults["rehydrate_responses"]), True),
         "rehydrate_allowlist_tools": _as_str_list(cfg("rehydrate_allowlist_tools", [])),
         "receipts_max_mb": max_mb if max_mb > 0 else int(defaults["receipts_max_mb"]),
+        "persist_vault": _as_bool(cfg("persist_vault", False), False),
     }
 
 
@@ -1119,7 +1128,7 @@ def register(ctx: Any) -> None:
             directory = Path("/nonexistent/eu-pii-model")
             preset = "bardsai-v1"
         detector = OnnxNerDetector(directory, timeout_ms=int(settings["ner_timeout_ms"]), preset=preset)
-        vault = SessionVault()
+        vault = SessionVault(db_path=vault_db_path() if settings.get("persist_vault") else None)
         gate = PrivacyGate(
             policy=policy,
             detector=detector,
