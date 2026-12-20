@@ -1,0 +1,9 @@
+{
+  "name": "eu-pii",
+  "label": "EU PII",
+  "version": "0.1.0",
+  "description": "EU PII gate data for the desktop page.",
+  "tab": { "hidden": true },
+  "entry": "index.js",
+  "api": "plugin_api.py"
+}
