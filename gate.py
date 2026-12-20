@@ -6,11 +6,24 @@ Dependency direction: ``__init__.py`` / ``cli.py`` -> ``gate.py`` -> (``tier1.py
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
+import json
+import re
+import threading
+import time
+import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlparse
 
-from .types import Action, DetectedSpan
+import yaml
+
+from .onnx_ner import ModelTimeoutError, ModelVerificationError
+from .tier1 import find_spans
+from .types import PLACEHOLDER_RE, Action, DetectedSpan
 
 __all__ = [
     "PolicyError",
@@ -26,6 +39,26 @@ __all__ = [
 ]
 
 DEFAULT_POLICY_PATH = Path(__file__).with_name("policy.example.yaml")
+
+_LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
+_RFC1918 = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_V6_LOOPBACK = ipaddress.ip_address("::1")
+_PREFIX_RE = re.compile(r"[A-Z][A-Z0-9_]{1,31}")
+_DEFAULT_KEYS = (
+    "unmapped_class_action",
+    "unmapped_rule_id",
+    "fail_mode",
+    "log_allows",
+    "thresholds",
+)
+_VERIFICATION_RULES = {
+    "missing": "eu_pii.model_missing.fail_closed",
+    "checksum": "eu_pii.model_checksum_mismatch.fail_closed",
+}
 
 
 class PolicyError(ValueError):
@@ -43,6 +76,26 @@ class Rule:
     threshold_group: str = "default"
 
 
+def _placeholder_prefix(entity_class: str) -> str:
+    """Placeholder stem: starts with a letter, then only ``A-Z0-9_``, length 2..32."""
+    cleaned = re.sub(r"[^A-Z0-9]+", "_", entity_class.upper()).strip("_")
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = "X" + cleaned
+    cleaned = cleaned[:32]
+    if len(cleaned) < 2:
+        cleaned = f"{cleaned}X"
+    if _PREFIX_RE.fullmatch(cleaned) is None:
+        return "ENTITY"
+    return cleaned
+
+
+def _parse_action(value: object, *, where: str) -> Action:
+    try:
+        return Action.from_str(str(value))
+    except ValueError as exc:
+        raise PolicyError(f"unknown policy action {value!r} ({where})") from exc
+
+
 class Policy:
     """Parsed ``policy.example.yaml`` / user policy.
 
@@ -56,38 +109,150 @@ class Policy:
     defaults: Mapping[str, Any]
     thresholds: Mapping[str, float]
 
+    def __init__(
+        self,
+        version: str,
+        digest: str,
+        rules: Mapping[str, Rule],
+        defaults: Mapping[str, Any],
+        thresholds: Mapping[str, float],
+    ) -> None:
+        self.version = version
+        self.digest = digest
+        self.rules = rules
+        self.defaults = defaults
+        self.thresholds = thresholds
+
     @classmethod
-    def load(cls, path: str | Path | None = None) -> "Policy":
+    def load(cls, path: str | Path | None = None) -> Policy:
         """Load a policy file; ``None`` loads the bundled ``policy.example.yaml``.
 
         Raises :class:`PolicyError` on a missing file, invalid YAML, an unknown action name,
         or a missing ``rules`` mapping.
         """
-        raise NotImplementedError
+        policy_path = DEFAULT_POLICY_PATH if path is None else Path(path)
+        if not policy_path.is_file():
+            raise PolicyError(f"policy file not found: {policy_path}")
+        try:
+            file_bytes = policy_path.read_bytes()
+        except OSError as exc:
+            raise PolicyError(f"policy file not found: {policy_path}") from exc
+        digest = hashlib.sha256(file_bytes).hexdigest()
+        try:
+            data = yaml.safe_load(file_bytes)
+        except yaml.YAMLError as exc:
+            raise PolicyError(f"policy YAML is invalid: {policy_path}") from exc
+        if not isinstance(data, dict):
+            raise PolicyError(f"policy YAML is invalid: {policy_path}")
+        version = data.get("policy_version")
+        if not isinstance(version, str) or not version.strip():
+            raise PolicyError("policy_version is missing")
+        defaults = data.get("defaults")
+        if not isinstance(defaults, dict):
+            raise PolicyError("policy defaults are missing")
+        missing = [key for key in _DEFAULT_KEYS if key not in defaults]
+        if missing:
+            raise PolicyError("policy defaults missing " + ", ".join(missing))
+        fail_mode = defaults["fail_mode"]
+        if fail_mode not in ("block", "route_local"):
+            raise PolicyError(f"defaults.fail_mode must be block or route_local, got {fail_mode!r}")
+        log_allows = defaults["log_allows"]
+        if not isinstance(log_allows, bool):
+            raise PolicyError("defaults.log_allows must be a boolean")
+        unmapped_rule = defaults["unmapped_rule_id"]
+        if not isinstance(unmapped_rule, str) or not unmapped_rule.strip():
+            raise PolicyError("defaults.unmapped_rule_id is missing")
+        _parse_action(defaults["unmapped_class_action"], where="defaults.unmapped_class_action")
+        raw_thresholds = defaults["thresholds"]
+        if not isinstance(raw_thresholds, dict) or "default" not in raw_thresholds:
+            raise PolicyError("defaults.thresholds must contain 'default'")
+        thresholds: dict[str, float] = {}
+        for key, value in raw_thresholds.items():
+            try:
+                thresholds[str(key)] = float(value)
+            except (TypeError, ValueError) as exc:
+                raise PolicyError(f"threshold {key!r} is not a number") from exc
+        raw_rules = data.get("rules")
+        if not isinstance(raw_rules, dict) or not raw_rules:
+            raise PolicyError("policy rules are missing or empty")
+        rules: dict[str, Rule] = {}
+        for entity_class, spec in raw_rules.items():
+            if not isinstance(entity_class, str) or not isinstance(spec, dict):
+                raise PolicyError("policy rules are missing or empty")
+            if spec.get("action") in (None, ""):
+                raise PolicyError(f"rule {entity_class} is missing action")
+            action = _parse_action(spec["action"], where=entity_class)
+            placeholder = spec.get("placeholder")
+            rule_id = spec.get("rule_id")
+            if not isinstance(placeholder, str) or not placeholder.strip():
+                raise PolicyError(f"rule {entity_class} is missing placeholder")
+            if not isinstance(rule_id, str) or not rule_id.strip():
+                raise PolicyError(f"rule {entity_class} is missing rule_id")
+            group = spec.get("threshold_group", "default")
+            if group in (None, ""):
+                group = "default"
+            if not isinstance(group, str):
+                raise PolicyError(f"rule {entity_class} has a non-string threshold_group")
+            rules[entity_class] = Rule(entity_class, action, placeholder, rule_id, group)
+        normalized = {
+            "unmapped_class_action": str(defaults["unmapped_class_action"]).strip(),
+            "unmapped_rule_id": unmapped_rule,
+            "fail_mode": fail_mode,
+            "log_allows": log_allows,
+            "thresholds": thresholds,
+        }
+        return cls(version.strip(), digest, rules, normalized, thresholds)
 
     def rule_for(self, entity_class: str) -> Rule:
         """Rule for ``entity_class``; unmapped classes get ``defaults.unmapped_class_action``."""
-        raise NotImplementedError
+        found = self.rules.get(entity_class)
+        if found is not None:
+            return found
+        return Rule(
+            entity_class=entity_class,
+            action=_parse_action(
+                self.defaults["unmapped_class_action"],
+                where="defaults.unmapped_class_action",
+            ),
+            placeholder=_placeholder_prefix(entity_class),
+            rule_id=str(self.defaults["unmapped_rule_id"]),
+            threshold_group="default",
+        )
 
     def action_for(self, entity_class: str) -> Action:
-        raise NotImplementedError
+        return self.rule_for(entity_class).action
 
     def threshold_for(self, entity_class: str) -> float:
         """Confidence threshold for ``entity_class`` (``threshold_group`` default/art9)."""
-        raise NotImplementedError
+        group = self.rule_for(entity_class).threshold_group
+        if group in self.thresholds:
+            return self.thresholds[group]
+        return self.thresholds["default"]
 
     @property
     def fail_mode(self) -> str:
         """``"block"`` or ``"route_local"`` from ``defaults.fail_mode``."""
-        raise NotImplementedError
+        return str(self.defaults["fail_mode"])
 
     @property
     def log_allows(self) -> bool:
-        raise NotImplementedError
+        return bool(self.defaults["log_allows"])
 
     @property
     def version_string(self) -> str:
-        raise NotImplementedError
+        return f"{self.version}@sha256:{self.digest[:8]}"
+
+
+class _Session:
+    """One session's placeholder tables. Values stay in RAM and never reach ``__repr__``."""
+
+    __slots__ = ("forward", "reverse", "counters", "last_used")
+
+    def __init__(self) -> None:
+        self.forward: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self.reverse: dict[str, str] = {}
+        self.counters: dict[str, int] = {}
+        self.last_used: float = 0.0
 
 
 class SessionVault:
@@ -104,29 +269,236 @@ class SessionVault:
         max_sessions: int = 128,
         max_entries_per_session: int = 2048,
         idle_ttl_s: float = 3600.0,
-    ) -> None: ...
+    ) -> None:
+        self.max_sessions = max_sessions
+        self.max_entries_per_session = max_entries_per_session
+        self.idle_ttl_s = idle_ttl_s
+        self._lock = threading.RLock()
+        self._sessions: OrderedDict[str, _Session] = OrderedDict()
+
+    def _purge_expired(self, now: float) -> None:
+        stale = [
+            session_id
+            for session_id, session in self._sessions.items()
+            if now - session.last_used >= self.idle_ttl_s
+        ]
+        for session_id in stale:
+            del self._sessions[session_id]
+
+    def _get_session(self, session_id: str, now: float, *, create: bool) -> _Session | None:
+        self._purge_expired(now)
+        session = self._sessions.get(session_id)
+        if session is None:
+            if not create:
+                return None
+            session = _Session()
+            self._sessions[session_id] = session
+        session.last_used = now
+        self._sessions.move_to_end(session_id)
+        while len(self._sessions) > self.max_sessions > 0:
+            self._sessions.popitem(last=False)
+        return self._sessions.get(session_id)
+
+    def _mint(self, session: _Session, prefix: str, raw_text: str) -> str:
+        key = (prefix, raw_text)
+        existing = session.forward.get(key)
+        if existing is not None:
+            session.forward.move_to_end(key)
+            return existing
+        while session.forward and len(session.forward) >= self.max_entries_per_session:
+            _old_key, dropped = session.forward.popitem(last=False)
+            session.reverse.pop(dropped, None)
+        number = session.counters.get(prefix, 0) + 1
+        token = f"[{prefix}_{number}]"
+        while token in session.reverse:
+            number += 1
+            token = f"[{prefix}_{number}]"
+        session.counters[prefix] = number
+        session.forward[key] = token
+        session.reverse[token] = raw_text
+        return token
 
     def get_or_mint(self, session_id: str, placeholder_prefix: str, raw_text: str) -> str:
         """Return the stable placeholder for ``raw_text`` in ``session_id`` (mint it on first sight)."""
-        raise NotImplementedError
+        with self._lock:
+            session = self._get_session(session_id, time.monotonic(), create=True)
+            if session is None:
+                raise RuntimeError("session vault cannot store a session")
+            return self._mint(session, placeholder_prefix, raw_text)
 
     def rehydrate(self, session_id: str, text: str) -> str:
         """Replace every known ``[CLASS_N]`` placeholder in ``text`` with its raw value."""
-        raise NotImplementedError
+        with self._lock:
+            session = self._get_session(session_id, time.monotonic(), create=False)
+            if session is None or not session.reverse:
+                return text
+            # Longest token first so ``[PERSON_10]`` is not clipped by ``[PERSON_1]``.
+            # One alternation pass: replacements are not scanned again.
+            tokens = sorted(session.reverse, key=len, reverse=True)
+            pattern = re.compile("|".join(re.escape(token) for token in tokens))
+            return pattern.sub(lambda match: session.reverse[match.group(0)], text)
 
     def evict(self, session_id: str) -> None:
         """Drop one session immediately (``on_session_reset`` / ``on_session_delete``)."""
-        raise NotImplementedError
+        with self._lock:
+            self._sessions.pop(session_id, None)
 
     def clear(self) -> None:
-        raise NotImplementedError
+        with self._lock:
+            self._sessions.clear()
 
     def __len__(self) -> int:
         """Number of live sessions (``forgets`` expired sessions first)."""
-        raise NotImplementedError
+        with self._lock:
+            self._purge_expired(time.monotonic())
+            return len(self._sessions)
 
     def __repr__(self) -> str:
         return f"<SessionVault sessions={len(self)}>"
+
+    def __getstate__(self) -> dict[str, Any]:
+        raise TypeError("SessionVault cannot be serialized")
+
+
+@dataclass
+class _Piece:
+    """One original span inside an equal-severity merge, in acceptance order."""
+
+    span: DetectedSpan
+    accept_index: int
+
+
+@dataclass(eq=False)
+class _Cluster:
+    """Accepted span or the envelope of several equal-severity spans."""
+
+    start: int
+    end: int
+    severity: int
+    pieces: list[_Piece]
+
+
+def _units(text: str, start: int, end: int) -> int:
+    """Non-space characters in ``text[start:end]``, or the raw length when ``text`` is absent."""
+    if end <= start:
+        return 0
+    if text and 0 <= start and end <= len(text):
+        return sum(1 for char in text[start:end] if not char.isspace())
+    return end - start
+
+
+def _sort_key(span: DetectedSpan, policy: Policy, text: str) -> tuple[Any, ...]:
+    return (
+        -int(policy.action_for(span.entity_class)),
+        -_units(text, span.start, span.end),
+        span.tier,
+        -float(span.confidence),
+        span.start,
+    )
+
+
+def _overlaps(left: _Cluster, right: _Cluster) -> bool:
+    return left.start < right.end and right.start < left.end
+
+
+def _merge(left: _Cluster, right: _Cluster) -> _Cluster:
+    return _Cluster(
+        start=min(left.start, right.start),
+        end=max(left.end, right.end),
+        severity=left.severity,
+        pieces=left.pieces + right.pieces,
+    )
+
+
+def _class_of(pieces: list[_Piece], start: int, end: int, text: str) -> str:
+    """Tier-1 class when it covers >= 80% of the envelope; otherwise the first-accepted class."""
+    merged = _units(text, start, end)
+    best: tuple[int, int, str] | None = None
+    for piece in pieces:
+        span = piece.span
+        if span.tier != 1:
+            continue
+        covered = _units(text, max(span.start, start), min(span.end, end))
+        ratio = 1.0 if merged <= 0 and covered == merged else (covered / merged if merged else 0.0)
+        if ratio + 1e-12 < 0.80:
+            continue
+        rank = (covered, -piece.accept_index)
+        if best is None or rank > (best[0], best[1]):
+            best = (covered, -piece.accept_index, span.entity_class)
+    if best is not None:
+        return best[2]
+    first = min(pieces, key=lambda piece: piece.accept_index)
+    return first.span.entity_class
+
+
+def _cluster_span(cluster: _Cluster, text: str) -> DetectedSpan:
+    return DetectedSpan(
+        cluster.start,
+        cluster.end,
+        _class_of(cluster.pieces, cluster.start, cluster.end, text),
+        confidence=max(piece.span.confidence for piece in cluster.pieces),
+        tier=min(piece.span.tier for piece in cluster.pieces),
+    )
+
+
+def _absorb(clusters: list[_Cluster], cluster: _Cluster) -> _Cluster | None:
+    """Merge ``cluster`` into equal-severity overlaps, or drop it when a higher one wins.
+
+    Higher-severity spans are processed first, so a lower span that grows into one is
+    rejected and the higher span stays. The loop re-checks after every envelope merge.
+    """
+    while True:
+        overlapping = [acc for acc in clusters if _overlaps(cluster, acc)]
+        if any(acc.severity > cluster.severity for acc in overlapping):
+            return None
+        lowers = [acc for acc in overlapping if acc.severity < cluster.severity]
+        equals = [acc for acc in overlapping if acc.severity == cluster.severity]
+        for low in lowers:
+            clusters.remove(low)
+        if not equals:
+            return cluster
+        for equal in equals:
+            clusters.remove(equal)
+            cluster = _merge(cluster, equal)
+
+
+def resolve_overlaps(
+    spans: list[DetectedSpan],
+    policy: Policy,
+    text: str = "",
+) -> list[DetectedSpan]:
+    """Severity-dominant, equal-severity envelope merge.
+
+    Sort key: ``(-severity, -coverage, tier, -confidence)``. A span that overlaps an
+    already accepted span of higher severity is skipped (Rule A). Equal-severity overlaps
+    expand to ``[min(start), max(end))`` (Rule B): the tier-1 class wins when that span
+    covers at least 80% of the merged non-space characters, otherwise the class is the
+    one accepted first. Merged spans keep the max confidence and the min tier.
+
+    ``text`` supplies the non-space counts. Without it, coverage is the character length.
+    """
+    usable = [span for span in spans if span.start < span.end]
+    if not usable:
+        return []
+    clusters: list[_Cluster] = []
+    ordered = sorted(usable, key=lambda span: _sort_key(span, policy, text))
+    for accept_index, span in enumerate(ordered):
+        cluster = _Cluster(
+            start=span.start,
+            end=span.end,
+            severity=int(policy.action_for(span.entity_class)),
+            pieces=[_Piece(span, accept_index)],
+        )
+        kept = _absorb(clusters, cluster)
+        if kept is not None:
+            clusters.append(kept)
+    resolved = [_cluster_span(cluster, text) for cluster in clusters]
+    resolved.sort(key=lambda span: (span.start, span.end))
+    return resolved
+
+
+def _overlaps_protected(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(start < stop and pos < end for pos, stop in ranges)
 
 
 @dataclass
@@ -151,18 +523,22 @@ class PrivacyGate:
     def __init__(
         self,
         *,
-        policy: "Policy | None" = None,
+        policy: Policy | None = None,
         detector: Any = None,
-        vault: "SessionVault | None" = None,
+        vault: SessionVault | None = None,
         fail_mode: str | None = None,
         log_allows: bool | None = None,
     ) -> None:
         """``detector`` is an :class:`onnx_ner.OnnxNerDetector` (or ``None`` -> model missing)."""
-        raise NotImplementedError
+        self._policy = policy if policy is not None else Policy.load()
+        self.detector = detector
+        self.vault = vault if vault is not None else SessionVault()
+        self.fail_mode = fail_mode if fail_mode is not None else self._policy.fail_mode
+        self.log_allows = self._policy.log_allows if log_allows is None else bool(log_allows)
 
     @property
     def policy(self) -> Policy:
-        raise NotImplementedError
+        return self._policy
 
     def scan(self, text: str) -> list[DetectedSpan]:
         """Tier 1 + Tier 2 + protected-span filter + threshold filter + overlap resolution.
@@ -170,7 +546,109 @@ class PrivacyGate:
         Raises the detector's ``ModelVerificationError`` / ``ModelTimeoutError`` /
         ``RuntimeError`` — :meth:`decide` is the fail-closed wrapper around this.
         """
-        raise NotImplementedError
+        spans = list(find_spans(text))
+        if self.detector is None:
+            raise ModelVerificationError("NER detector is not loaded", reason="missing")
+        spans.extend(self.detector.detect(text))
+        spans = [span for span in spans if 0 <= span.start < span.end <= len(text)]
+        protected = [(match.start(), match.end()) for match in PLACEHOLDER_RE.finditer(text)]
+        if protected:
+            spans = [
+                span
+                for span in spans
+                if not _overlaps_protected(span.start, span.end, protected)
+            ]
+        kept: list[DetectedSpan] = []
+        for span in spans:
+            if span.tier == 1 or span.confidence >= self.policy.threshold_for(span.entity_class):
+                kept.append(span)
+        return resolve_overlaps(kept, self.policy, text)
+
+    def _model_rev(self, explicit: str) -> str:
+        if explicit:
+            return explicit
+        detector = self.detector
+        if detector is None:
+            return ""
+        try:
+            rev = getattr(detector, "model_rev", "")
+            if callable(rev):
+                rev = rev()
+        except Exception:
+            return ""
+        return rev if isinstance(rev, str) else ""
+
+    def _fail_closed(
+        self,
+        rule_id: str,
+        *,
+        started: float,
+        session_id: str,
+        model_rev: str,
+    ) -> Decision:
+        return Decision(
+            verdict="block",
+            rule_id=rule_id,
+            entity_classes={},
+            spans=(),
+            masked_text=None,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            session_id=session_id,
+            model_rev=model_rev,
+            fail_closed=True,
+        )
+
+    def _from_spans(
+        self,
+        text: str,
+        spans: list[DetectedSpan],
+        *,
+        session_id: str,
+        model_rev: str,
+        started: float,
+    ) -> Decision:
+        if spans:
+            verdict_action = max(self.policy.action_for(span.entity_class) for span in spans)
+        else:
+            verdict_action = Action.ALLOW
+        if verdict_action == Action.ALLOW:
+            rule_id = ""
+        else:
+            winners = [
+                span
+                for span in spans
+                if self.policy.action_for(span.entity_class) == verdict_action
+            ]
+            winners.sort(
+                key=lambda span: (
+                    span.tier,
+                    self.policy.rule_for(span.entity_class).rule_id,
+                    span.start,
+                )
+            )
+            rule_id = self.policy.rule_for(winners[0].entity_class).rule_id
+        counts: dict[str, int] = {}
+        for span in spans:
+            counts[span.entity_class] = counts.get(span.entity_class, 0) + 1
+        masked = text
+        for span in sorted(spans, key=lambda item: item.start, reverse=True):
+            if self.policy.action_for(span.entity_class) < Action.MASK_AND_FORWARD:
+                continue
+            raw = text[span.start : span.end]
+            prefix = self.policy.rule_for(span.entity_class).placeholder
+            token = self.vault.get_or_mint(session_id, prefix, raw)
+            masked = masked[: span.start] + token + masked[span.end :]
+        return Decision(
+            verdict=verdict_action.verdict,
+            rule_id=rule_id,
+            entity_classes=counts,
+            spans=tuple(spans),
+            masked_text=masked,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            session_id=session_id,
+            model_rev=model_rev,
+            fail_closed=False,
+        )
 
     def decide(
         self,
@@ -191,23 +669,110 @@ class PrivacyGate:
         ``eu_pii.model_error.fail_closed``. ``Decision.rule_id`` is ``""`` when the
         verdict is ``"allow"``.
         """
-        raise NotImplementedError
+        del tool_name  # receipt label; the hook layer records it, the decision does not
+        started = time.perf_counter()
+        try:
+            spans = self.scan(text)
+            return self._from_spans(
+                text,
+                spans,
+                session_id=session_id,
+                model_rev=self._model_rev(model_rev),
+                started=started,
+            )
+        except ModelVerificationError as exc:
+            reason = getattr(exc, "reason", "missing")
+            rule_id = _VERIFICATION_RULES.get(reason, "eu_pii.model_missing.fail_closed")
+        except ModelTimeoutError:
+            rule_id = "eu_pii.model_timeout.fail_closed"
+        except BaseException:
+            rule_id = "eu_pii.model_error.fail_closed"
+        return self._fail_closed(
+            rule_id,
+            started=started,
+            session_id=session_id,
+            model_rev=self._model_rev(model_rev),
+        )
 
     def mask(self, text: str, session_id: str = "") -> str:
         """Return ``text`` with every non-allow span replaced by a stable placeholder.
 
         Fixpoint: ``mask(mask(x, sid), sid) == mask(x, sid)``.
         """
-        raise NotImplementedError
+        masked = self.decide(text, session_id=session_id).masked_text
+        if masked is None:
+            return text
+        return masked
 
 
 class RouteLocalError(RuntimeError):
     """``route_local`` could not be honoured (no config, non-local host, transport error)."""
 
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """A local chat hop must not bounce the unmasked payload off this machine."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise RouteLocalError("local endpoint redirected")
+
+
+def _hostname(base_url: str) -> str | None:
+    raw = base_url.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    host = parsed.hostname
+    if host is None and "://" not in raw:
+        try:
+            host = urlparse("//" + raw).hostname
+        except ValueError:
+            return None
+    if not host:
+        return None
+    return host.lower().rstrip(".")
+
+
+def _ip_is_local(value: str) -> bool:
+    try:
+        parsed: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if isinstance(parsed, ipaddress.IPv6Address):
+        mapped = parsed.ipv4_mapped
+        if mapped is not None:
+            parsed = mapped
+        elif parsed == _V6_LOOPBACK:
+            return True
+        else:
+            return False
+    return parsed in _LOOPBACK_V4 or any(parsed in network for network in _RFC1918)
+
+
 def is_local_endpoint(base_url: str) -> bool:
     """True when ``base_url`` points at loopback or an explicit RFC1918/private host literal."""
-    raise NotImplementedError
+    if not isinstance(base_url, str):
+        return False
+    host = _hostname(base_url)
+    if host is None:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    return _ip_is_local(host)
+
+
+def _chat_messages(request: Mapping[str, Any]) -> Any:
+    if not isinstance(request, Mapping):
+        return None
+    messages = request.get("messages")
+    if messages:
+        return messages
+    alternate = request.get("input")
+    if alternate:
+        return alternate
+    return None
 
 
 def route_local_chat(
@@ -225,5 +790,39 @@ def route_local_chat(
     * returns the parsed JSON response dict
     * raises :class:`RouteLocalError` on any transport/timeout/non-200/parse error
     """
-    raise NotImplementedError
-
+    if not is_local_endpoint(base_url):
+        raise RouteLocalError("refusing non-local endpoint")
+    messages = _chat_messages(request)
+    if not messages:
+        raise RouteLocalError("local route has no messages")
+    payload = json.dumps(
+        {"model": model, "messages": messages, "stream": False},
+    ).encode("utf-8")
+    endpoint = base_url.rstrip("/") + "/chat/completions"
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    # Empty ProxyHandler: never honour HTTP_PROXY for an unmasked local hop.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect)
+    try:
+        with opener.open(req, timeout=timeout_s) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            body = response.read()
+    except RouteLocalError:
+        raise
+    except Exception as exc:
+        raise RouteLocalError("local endpoint request failed") from exc
+    if not isinstance(status, int) or status < 200 or status >= 300:
+        raise RouteLocalError(f"local endpoint HTTP {status}")
+    try:
+        parsed = json.loads(body)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise RouteLocalError("local endpoint returned non-JSON") from exc
+    if not isinstance(parsed, dict) or not parsed.get("choices"):
+        raise RouteLocalError("local endpoint returned no choices")
+    return parsed
