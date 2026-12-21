@@ -48,3 +48,17 @@ def test_settings_fields_follow_the_payload() -> None:
     assert "payload.current" in source
     assert "bardsai-v1" not in source
     assert "tool_allowlist_overrides" not in source
+
+
+def test_desktop_registers_statusbar_chip_right_pane_page_and_palette() -> None:
+    source = _source()
+    assert "STATUSBAR_AREAS.right" in source
+    assert "area: 'panes'" in source
+    assert "placement: 'right'" in source
+    assert "activeSessionId" in source
+    assert "PALETTE_AREA" in source
+    assert "{ id: 'observed', label: 'observed' }" in source
+    # Palette commands must use { id, label, keywords, run }, never legacy { command, title, action }.
+    assert "keywords:" in source and "run:" in source
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", source), "desktop plugin must use var(--ui-*) tokens only"
+

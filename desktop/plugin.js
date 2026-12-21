@@ -1,21 +1,29 @@
 /**
- * EU PII desktop page. Backend: dashboard/plugin_api.py via ctx.rest
- * (the host prefixes /api/plugins/eu-pii). No pane — the page is the surface.
+ * EU PII desktop plugin. Backend: dashboard/plugin_api.py via ctx.rest
+ * (the host prefixes /api/plugins/eu-pii).
  *
- * TabsContent is not exported by this app's SDK, so the active tab body is
- * rendered next to Tabs / TabsList / TabsTrigger.
- *
- * Settings is the first tab. Fields come from GET /settings (`defs`, otherwise
- * the types of `current`). Each Save posts one {key, value} to POST /settings.
+ * Surfaces registered so every Desktop window has a predictable control:
+ *   1. STATUSBAR_AREAS.right — shield chip + 1-click Enforce/Observe/Off popover
+ *   2. area: 'panes' (placement: 'right') — session-scoped live Vault & Receipts inspector
+ *   3. ROUTES_AREA + SIDEBAR_NAV_AREA — full /eu-pii workspace (Settings, Receipts, Vault, Tools)
+ *   4. PALETTE_AREA — Command Palette shortcuts
  */
 import {
+  host,
+  useValue,
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
+  PALETTE_AREA,
+  STATUSBAR_AREAS,
   Badge,
   Button,
+  Codicon,
   ConfirmDialog,
   EmptyState,
   ErrorState,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   ScrollArea,
   SegmentedControl,
   Skeleton,
@@ -30,11 +38,24 @@ import {
 import { useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
+const GATE_MODE_OPTIONS = [
+  { id: 'enforce', label: 'Enforce' },
+  { id: 'observe', label: 'Observe' },
+  { id: 'off', label: 'Off' }
+]
+
+const PANE_SECTIONS = [
+  { id: 'vault', label: 'This Chat' },
+  { id: 'receipts', label: 'Receipts' }
+]
+
 const VERDICTS = [
   { id: 'all', label: 'all' },
   { id: 'block', label: 'block' },
   { id: 'route_local', label: 'route_local' },
   { id: 'mask_and_forward', label: 'mask_and_forward' },
+  { id: 'observed', label: 'observed' },
+  { id: 'observed_aux_bypass', label: 'aux_bypass' },
   { id: 'allow', label: 'allow' }
 ]
 
@@ -43,8 +64,13 @@ const TONE = {
   block: 'var(--ui-red)',
   review: 'var(--ui-yellow)',
   route_local: 'var(--ui-yellow)',
+  observed: 'var(--ui-yellow)',
+  observed_aux_bypass: 'var(--ui-yellow)',
+  observe: 'var(--ui-yellow)',
   allow: 'var(--ui-green)',
-  mask_and_forward: 'var(--ui-accent)'
+  enforce: 'var(--ui-green)',
+  mask_and_forward: 'var(--ui-accent)',
+  off: 'var(--ui-text-secondary)'
 }
 
 const CELL = {
@@ -68,6 +94,18 @@ const PAGE = {
   boxSizing: 'border-box',
   color: 'var(--ui-text-primary)',
   overflow: 'auto'
+}
+
+const PANE_WRAP = {
+  height: '100%',
+  minHeight: 0,
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '0.65rem',
+  padding: '0.75rem 0.85rem',
+  boxSizing: 'border-box',
+  color: 'var(--ui-text-primary)',
+  overflow: 'hidden'
 }
 
 const INPUT = {
@@ -131,7 +169,11 @@ function readHttp(error) {
 }
 
 function failText(error) {
-  const body = readHttp(error).body || {}
+  const http = readHttp(error)
+  if (http.status === 404) {
+    return 'Gateway backend is off in config.yaml. Enable EU PII in Hermes Market -> Plugins (or run hermes plugins enable eu-pii).'
+  }
+  const body = http.body || {}
   if (typeof body.error === 'string' && body.error) return body.error
   if (typeof body.reason === 'string' && body.reason) return body.reason
   if (typeof body.detail === 'string' && body.detail) return body.detail
@@ -172,6 +214,38 @@ function tone(name) {
   }
 }
 
+function effectiveGateMode(settingsPayload) {
+  const current = settingsPayload && settingsPayload.current && typeof settingsPayload.current === 'object'
+    ? settingsPayload.current
+    : null
+  if (!current) return 'enforce'
+  if (current.enabled_gate === false) return 'off'
+  const raw = String(current.gate_mode || 'enforce').toLowerCase()
+  if (raw === 'observe' || raw === 'off' || raw === 'enforce') return raw
+  return 'enforce'
+}
+
+async function applyGateMode(nextMode, currentSettings) {
+  const normalized = nextMode === 'observe' || nextMode === 'off' ? nextMode : 'enforce'
+  if (normalized !== 'off' && currentSettings && currentSettings.enabled_gate === false) {
+    await api('/settings', { method: 'POST', body: { key: 'enabled_gate', value: true } })
+  }
+  await api('/settings', { method: 'POST', body: { key: 'gate_mode', value: normalized } })
+  queryClient.invalidateQueries({ queryKey: ['eu-pii', 'settings'] })
+  queryClient.invalidateQueries({ queryKey: ['eu-pii', 'status'] })
+}
+
+function openInspectorWorkspace(ctx) {
+  if (host && typeof host.openWorkspace === 'function') {
+    host.openWorkspace('eu-pii:inspector', {
+      title: 'EU PII Inspector',
+      render: () => jsx(EuPiiInspectorPane, { ctx })
+    })
+    return
+  }
+  if (host && typeof host.navigate === 'function') host.navigate('/eu-pii')
+}
+
 function Loading() {
   return jsxs('div', {
     style: { display: 'grid', gap: '0.5rem' },
@@ -185,6 +259,59 @@ function Loading() {
 
 function Failed({ title, error }) {
   return jsx(ErrorState, { title, description: failText(error) })
+}
+
+function ModeSwitchBar({ compact }) {
+  const [err, setErr] = useState('')
+  const settingsQuery = useQuery({
+    queryKey: ['eu-pii', 'settings'],
+    queryFn: () => api('/settings'),
+    refetchInterval: 5000
+  })
+  const switchMutation = useMutation({
+    mutationFn: (next) => applyGateMode(next, settingsQuery.data && settingsQuery.data.current)
+  })
+
+  if (settingsQuery.isError && !settingsQuery.data) {
+    return jsx('p', {
+      style: { margin: 0, fontSize: '12px', color: 'var(--ui-yellow)' },
+      children: failText(settingsQuery.error)
+    })
+  }
+
+  const mode = effectiveGateMode(settingsQuery.data)
+  const hint = mode === 'observe'
+    ? 'Observe logs receipts and latency without blocking or masking.'
+    : mode === 'off'
+      ? 'Gate bypassed (0 ms).'
+      : 'Enforce masks PII, routes Art. 9 locally, and blocks live secrets.'
+
+  return jsxs('div', {
+    style: { display: 'grid', gap: '0.3rem' },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' },
+        children: [
+          jsx(SegmentedControl, {
+            options: GATE_MODE_OPTIONS,
+            value: mode,
+            sizing: 'content',
+            onChange: async (next) => {
+              setErr('')
+              try {
+                await switchMutation.mutateAsync(next)
+              } catch (error) {
+                setErr(failText(error))
+              }
+            }
+          }),
+          jsx(Badge, { variant: 'outline', style: tone(mode), children: mode })
+        ]
+      }),
+      !compact ? jsx('p', { style: HINT, children: hint }) : null,
+      err ? jsx('p', { style: { margin: 0, fontSize: '12px', color: 'var(--ui-red)' }, children: err }) : null
+    ]
+  })
 }
 
 function table(headers, rows) {
@@ -223,9 +350,10 @@ function ReceiptsTab() {
         : 'No receipts with verdict ' + verdict + '.'
     })
   } else {
+    const newestFirst = rows.slice().reverse()
     body = table(
       ['time', 'verdict', 'rule_id', 'tool_name', 'classes', 'placeholders', 'latency_ms'],
-      rows.map((row, index) => jsx('tr', {
+      newestFirst.map((row, index) => jsx('tr', {
         key: String(row.receipt_id || index),
         children: [
           jsx('td', { style: CELL, children: cell(row.ts) }),
@@ -378,7 +506,7 @@ function VaultTab() {
               all: true,
               session: null,
               title: 'Purge all sessions?',
-              description: 'Remove every stored placeholder from the vault.'
+              description: 'Remove every stored placeholder in the vault.'
             }),
             children: 'Purge all'
           })
@@ -620,6 +748,15 @@ function saveProblem(saved) {
 }
 
 function settingControl(field, raw, onChange, disabled) {
+  if (field.key === 'gate_mode') {
+    const chosen = String(raw || 'enforce').toLowerCase()
+    return jsx(SegmentedControl, {
+      options: GATE_MODE_OPTIONS,
+      value: chosen === 'observe' || chosen === 'off' ? chosen : 'enforce',
+      onChange: (next) => onChange(next),
+      sizing: 'content'
+    })
+  }
   if (field.kind === 'boolean') {
     return jsx(Switch, {
       checked: raw === true,
@@ -792,9 +929,241 @@ function StatusStrip({ query }) {
   })
 }
 
+function EuPiiInspectorPane({ ctx }) {
+  if (ctx && typeof ctx.rest === 'function') bindApi(ctx.rest)
+  const activeSessionId = host && host.state && host.state.activeSessionId
+    ? useValue(host.state.activeSessionId)
+    : ''
+  const sessionId = typeof activeSessionId === 'string' ? activeSessionId : ''
+  const [section, setSection] = useState('vault')
+  const [reveal, setReveal] = useState(false)
+
+  const statusQuery = useQuery({
+    queryKey: ['eu-pii', 'status'],
+    queryFn: () => api('/status'),
+    refetchInterval: 5000
+  })
+  const entriesQuery = useQuery({
+    queryKey: ['eu-pii', 'vault', 'entries', sessionId, reveal ? 1 : 0],
+    queryFn: () => api('/vault/' + encodeURIComponent(sessionId) + (reveal ? '?reveal=1' : '')),
+    enabled: section === 'vault' && sessionId !== '',
+    refetchInterval: 4000
+  })
+  const receiptsQuery = useQuery({
+    queryKey: ['eu-pii', 'receipts', 'pane'],
+    queryFn: () => api('/receipts?limit=30'),
+    enabled: section === 'receipts',
+    refetchInterval: 4000
+  })
+  const purgeMutation = useMutation({
+    mutationFn: (sid) => api('/vault/purge', { method: 'POST', body: { session: sid } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['eu-pii', 'vault'] })
+  })
+
+  let content
+  if (section === 'vault') {
+    if (!sessionId) {
+      content = jsx(EmptyState, {
+        title: 'No active chat',
+        description: 'Open or select a chat to inspect its live placeholder map.'
+      })
+    } else if (entriesQuery.isLoading) {
+      content = jsx(Loading, {})
+    } else if (entriesQuery.isError && !entriesQuery.data) {
+      content = jsx(Failed, { title: 'Vault unavailable', error: entriesQuery.error })
+    } else {
+      const pairs = (entriesQuery.data && entriesQuery.data.entries) || []
+      content = jsxs('div', {
+        style: { display: 'grid', gap: '0.5rem' },
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem', flexWrap: 'wrap' },
+            children: [
+              jsx('span', { style: HINT, children: sessionId.slice(0, 18) + ' · ' + pairs.length + ' tokens' }),
+              pairs.length ? jsxs('div', {
+                style: { display: 'flex', gap: '0.35rem' },
+                children: [
+                  jsx(Button, {
+                    type: 'button',
+                    variant: 'outline',
+                    onClick: () => setReveal(!reveal),
+                    children: reveal ? 'Hide' : 'Reveal'
+                  }),
+                  jsx(Button, {
+                    type: 'button',
+                    variant: 'destructiveOutline',
+                    disabled: purgeMutation.isPending,
+                    onClick: () => purgeMutation.mutate(sessionId),
+                    children: 'Purge'
+                  })
+                ]
+              }) : null
+            ]
+          }),
+          pairs.length ? jsxs('div', {
+            style: { display: 'grid', gap: '0.35rem' },
+            children: pairs.map((pair, idx) => jsxs('div', {
+              key: String((pair && pair[0]) || idx),
+              style: {
+                display: 'flex',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                padding: '0.4rem 0.55rem',
+                border: '1px solid var(--ui-stroke-secondary)',
+                borderRadius: '6px',
+                fontSize: '12px'
+              },
+              children: [
+                jsx('code', { style: { color: 'var(--ui-accent)', fontWeight: 600 }, children: cell(pair && pair[0]) }),
+                jsx('span', { style: { overflowWrap: 'anywhere', textAlign: 'right' }, children: cell(pair && pair[1]) })
+              ]
+            }))
+          }) : jsx(EmptyState, {
+            title: 'No placeholders in this chat',
+            description: 'Masked values in this conversation appear here.'
+          })
+        ]
+      })
+    }
+  } else {
+    const rows = ((receiptsQuery.data && receiptsQuery.data.receipts) || []).slice().reverse()
+    if (receiptsQuery.isLoading) content = jsx(Loading, {})
+    else if (receiptsQuery.isError && !receiptsQuery.data) content = jsx(Failed, { title: 'Receipts unavailable', error: receiptsQuery.error })
+    else if (!rows.length) {
+      content = jsx(EmptyState, { title: 'No receipts yet', description: 'Recent gate decisions appear here.' })
+    } else {
+      content = jsxs('div', {
+        style: { display: 'grid', gap: '0.4rem' },
+        children: rows.map((row, idx) => jsxs('div', {
+          key: String(row.receipt_id || idx),
+          style: {
+            display: 'grid',
+            gap: '0.2rem',
+            padding: '0.45rem 0.55rem',
+            border: '1px solid var(--ui-stroke-secondary)',
+            borderRadius: '6px',
+            fontSize: '12px'
+          },
+          children: [
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem' },
+              children: [
+                jsx(Badge, { variant: 'outline', style: tone(row.verdict), children: cell(row.verdict) }),
+                jsx('span', { style: HINT, children: cell(row.latency_ms) + ' ms' })
+              ]
+            }),
+            jsx('div', { style: { fontWeight: 500, overflowWrap: 'anywhere' }, children: cell(row.rule_id) || 'allow' }),
+            jsx('div', { style: HINT, children: cell(row.tool_name) + (classesText(row.entity_classes) ? ' · ' + classesText(row.entity_classes) : '') })
+          ]
+        }))
+      })
+    }
+  }
+
+  const modelOk = statusQuery.data && statusQuery.data.model_ok
+  return jsxs('div', {
+    style: PANE_WRAP,
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' },
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600, fontSize: '13px' },
+            children: [
+              jsx(Codicon, { name: 'shield' }),
+              jsx('span', { children: 'EU PII Gate' })
+            ]
+          }),
+          statusQuery.data ? jsx('span', {
+            style: { fontSize: '11px', color: modelOk ? 'var(--ui-green)' : 'var(--ui-red)' },
+            children: modelOk ? 'ONNX ready' : 'model missing'
+          }) : null
+        ]
+      }),
+      jsx(ModeSwitchBar, { compact: true }),
+      jsx(SegmentedControl, { options: PANE_SECTIONS, value: section, onChange: setSection }),
+      jsx(ScrollArea, { style: { flex: 1, minHeight: 0 }, children: content }),
+      jsx(Button, {
+        type: 'button',
+        variant: 'outline',
+        onClick: () => { if (host && typeof host.navigate === 'function') host.navigate('/eu-pii') },
+        children: 'All Settings & Tool Allowlist'
+      })
+    ]
+  })
+}
+
+function EuPiiStatusBarChip({ ctx }) {
+  if (ctx && typeof ctx.rest === 'function') bindApi(ctx.rest)
+  const settingsQuery = useQuery({
+    queryKey: ['eu-pii', 'settings'],
+    queryFn: () => api('/settings'),
+    refetchInterval: 8000
+  })
+  const unmounted = settingsQuery.isError && !settingsQuery.data
+  const mode = unmounted ? 'off' : effectiveGateMode(settingsQuery.data)
+  const label = unmounted
+    ? 'EU PII: Unmounted'
+    : 'EU PII: ' + mode.charAt(0).toUpperCase() + mode.slice(1)
+  const dotColor = unmounted ? 'var(--ui-text-secondary)' : (TONE[mode] || 'var(--ui-text-secondary)')
+
+  return jsxs(Popover, {
+    children: [
+      jsx(PopoverTrigger, {
+        asChild: true,
+        children: jsxs('button', {
+          type: 'button',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '0.35rem',
+            padding: '0.1rem 0.45rem',
+            border: 'none',
+            borderRadius: '4px',
+            background: 'transparent',
+            color: dotColor,
+            fontSize: '11px',
+            cursor: 'pointer'
+          },
+          title: 'EU PII privacy gate',
+          children: [
+            jsx(Codicon, { name: 'shield' }),
+            jsx('span', { children: label })
+          ]
+        })
+      }),
+      jsx(PopoverContent, {
+        align: 'end',
+        style: { width: '19rem', padding: '0.75rem', display: 'grid', gap: '0.6rem' },
+        children: [
+          jsx('div', { style: { fontWeight: 600, fontSize: '12px' }, children: 'EU PII Egress Gate' }),
+          jsx(ModeSwitchBar, { compact: false }),
+          jsxs('div', {
+            style: { display: 'flex', gap: '0.4rem', flexWrap: 'wrap' },
+            children: [
+              jsx(Button, {
+                type: 'button',
+                variant: 'secondary',
+                onClick: () => openInspectorWorkspace(ctx),
+                children: 'Open Inspector'
+              }),
+              jsx(Button, {
+                type: 'button',
+                variant: 'outline',
+                onClick: () => { if (host && typeof host.navigate === 'function') host.navigate('/eu-pii') },
+                children: 'Full Settings'
+              })
+            ]
+          })
+        ]
+      })
+    ]
+  })
+}
+
 function EuPiiPage({ ctx }) {
   if (ctx && typeof ctx.rest === 'function') bindApi(ctx.rest)
-  const [tab, setTab] = useState('receipts')
+  const [tab, setTab] = useState('settings')
   const statusQuery = useQuery({
     queryKey: ['eu-pii', 'status'],
     queryFn: () => api('/status'),
@@ -804,6 +1173,7 @@ function EuPiiPage({ ctx }) {
     style: PAGE,
     children: [
       jsx('h1', { style: { margin: 0, fontSize: '1.4rem', fontWeight: 500 }, children: 'EU PII gate' }),
+      jsx(ModeSwitchBar, { compact: false }),
       jsx(StatusStrip, { query: statusQuery }),
       jsxs(Tabs, {
         value: tab,
@@ -842,6 +1212,76 @@ export default {
       id: 'eu-pii-nav',
       area: SIDEBAR_NAV_AREA,
       data: { path: '/eu-pii', label: 'EU PII', codicon: 'shield' }
+    })
+    ctx.register({
+      id: 'eu-pii-inspector',
+      area: 'panes',
+      title: 'EU PII',
+      data: {
+        placement: 'right',
+        dock: { pane: 'workspace', pos: 'right' },
+        width: '360px'
+      },
+      render: () => jsx(EuPiiInspectorPane, { ctx })
+    })
+    ctx.register({
+      id: 'eu-pii-chip',
+      area: STATUSBAR_AREAS.right,
+      render: () => jsx(EuPiiStatusBarChip, { ctx })
+    })
+    ctx.register({
+      id: 'eu-pii-cmd-open',
+      area: PALETTE_AREA,
+      data: {
+        id: 'eu-pii.open',
+        label: 'EU PII: Open Settings & Receipts',
+        keywords: ['pii', 'privacy', 'gdpr', 'gate', 'receipts', 'vault'],
+        run: () => { if (host && typeof host.navigate === 'function') host.navigate('/eu-pii') }
+      }
+    })
+    ctx.register({
+      id: 'eu-pii-cmd-inspector',
+      area: PALETTE_AREA,
+      data: {
+        id: 'eu-pii.inspector',
+        label: 'EU PII: Open Live Inspector Tab',
+        keywords: ['pii', 'inspector', 'sidebar', 'vault', 'receipts'],
+        run: () => openInspectorWorkspace(ctx)
+      }
+    })
+    ctx.register({
+      id: 'eu-pii-cmd-observe',
+      area: PALETTE_AREA,
+      data: {
+        id: 'eu-pii.observe',
+        label: 'EU PII: Switch Gate to Observe Mode',
+        keywords: ['pii', 'observe', 'bypass', 'mode'],
+        run: async () => {
+          try {
+            await applyGateMode('observe', { enabled_gate: true })
+            if (host && typeof host.notify === 'function') host.notify({ title: 'EU PII switched to Observe mode' })
+          } catch (error) {
+            if (host && typeof host.notify === 'function') host.notify({ title: 'EU PII mode switch failed', description: failText(error) })
+          }
+        }
+      }
+    })
+    ctx.register({
+      id: 'eu-pii-cmd-enforce',
+      area: PALETTE_AREA,
+      data: {
+        id: 'eu-pii.enforce',
+        label: 'EU PII: Switch Gate to Enforce Mode',
+        keywords: ['pii', 'enforce', 'arm', 'mode'],
+        run: async () => {
+          try {
+            await applyGateMode('enforce', { enabled_gate: true })
+            if (host && typeof host.notify === 'function') host.notify({ title: 'EU PII armed (Enforce mode)' })
+          } catch (error) {
+            if (host && typeof host.notify === 'function') host.notify({ title: 'EU PII mode switch failed', description: failText(error) })
+          }
+        }
+      }
     })
   }
 }
