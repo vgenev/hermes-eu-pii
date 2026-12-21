@@ -59,6 +59,7 @@ __all__ = [
 
 SETTINGS_DEFAULTS: dict[str, Any] = {
     "enabled_gate": True,
+    "gate_mode": "enforce",
     "policy_path": "",
     "fail_mode": "block",
     "model_preset": "bardsai-v1",
@@ -329,6 +330,11 @@ def _matches_type(kind: str, value: Any) -> bool:
 
 
 def _normalize_settings(merged: dict[str, Any]) -> dict[str, Any]:
+    raw_mode = merged.get("gate_mode")
+    if isinstance(raw_mode, str) and raw_mode.strip().lower() in {"enforce", "observe", "off"}:
+        merged["gate_mode"] = raw_mode.strip().lower()
+    else:
+        merged["gate_mode"] = "enforce"
     allow = merged.get("rehydrate_allowlist_tools")
     if isinstance(allow, tuple):
         merged["rehydrate_allowlist_tools"] = list(allow)
@@ -424,6 +430,11 @@ def validate_setting(key: Any, value: Any) -> Any:
     kind = expected_type(checked)
     if not _matches_type(kind, value):
         raise SettingsError(f"setting {checked!r} expects {kind}")
+    if checked == "gate_mode":
+        normalized = value.strip().lower()
+        if normalized not in {"enforce", "observe", "off"}:
+            raise SettingsError("setting 'gate_mode' expects 'enforce', 'observe', or 'off'")
+        return normalized
     return value
 
 
@@ -492,6 +503,12 @@ def apply_setting(key: Any, value: Any) -> dict[str, Any]:
     current = persisted_settings()
     if current.get(key) != validated:
         raise SettingsError(f"setting {key!r} did not persist")
+    if _RUNTIME_SETTINGS is not None:
+        _RUNTIME_SETTINGS[str(key)] = validated
+    pkg = sys.modules.get("eu_pii")
+    state = getattr(pkg, "_STATE", None) if pkg is not None else None
+    if state is not None and isinstance(getattr(state, "settings", None), dict):
+        state.settings[str(key)] = validated
     return current
 
 

@@ -97,6 +97,7 @@ _MAX_LEAF_DECISIONS = 65536
 _SCAN_KEYS = ("messages", "system", "input", "instructions")
 _UNCAUGHT = (KeyboardInterrupt, SystemExit, GeneratorExit)
 _VERDICT_RANK = {"allow": 0, "mask_and_forward": 1, "route_local": 2, "block": 3}
+_GATE_MODES = frozenset({"enforce", "observe", "off"})
 _PLACEHOLDER_RE = re.compile(r"\[[A-Z][A-Z0-9_]*_\d+\]")
 
 # A string under one of these keys may itself be JSON. ``json.dumps`` escapes
@@ -450,8 +451,17 @@ class _Plugin:
         self.decisions = _DecisionCache()
         self.leaf_cache = _LeafDecisionCache()
 
+    def _mode(self) -> str:
+        if not bool(self.settings.get("enabled_gate", True)):
+            return "off"
+        raw = str(self.settings.get("gate_mode", "enforce") or "enforce").strip().lower()
+        return raw if raw in _GATE_MODES else "enforce"
+
     def _enabled(self) -> bool:
-        return bool(self.settings.get("enabled_gate", True))
+        return self._mode() != "off"
+
+    def _enforcing(self) -> bool:
+        return self._mode() == "enforce"
 
     def _allowlist(self) -> list[str]:
         raw = self.settings.get("rehydrate_allowlist_tools") or []
@@ -506,6 +516,33 @@ class _Plugin:
             )
         except Exception:
             logger.warning("eu-pii receipt write failed (%s)", type(tool_name).__name__ if False else tool_name)
+
+    def _receipt_observed(
+        self,
+        decision: Decision,
+        payload: bytes,
+        tool_name: str,
+        *,
+        placeholders: int = 0,
+    ) -> None:
+        """Write an ``observed`` receipt when ``gate_mode == 'observe'`` sees a non-allow hit."""
+        if decision.verdict == "allow" and not decision.fail_closed and not self.gate.log_allows:
+            return
+        verdict = "allow" if (decision.verdict == "allow" and not decision.fail_closed) else "observed"
+        try:
+            self.receipts.write(
+                verdict=verdict,
+                rule_id=str(decision.rule_id or ""),
+                entity_classes=dict(decision.entity_classes),
+                payload=payload if isinstance(payload, bytes) else b"",
+                tool_name=str(tool_name or ""),
+                model_rev=str(decision.model_rev or ""),
+                policy_version=self.gate.policy.version_string,
+                latency_ms=float(decision.latency_ms or 0.0),
+                placeholders=placeholders,
+            )
+        except Exception:
+            logger.warning("eu-pii observe receipt write failed (%s)", tool_name)
 
     def _receipt_aux_bypass(self, decision: Decision, payload: bytes, tool_name: str) -> None:
         """Write ``observed_aux_bypass`` when the receipt schema accepts it.
@@ -921,6 +958,7 @@ class _Plugin:
         session_id: str,
         *,
         downgrade: bool = True,
+        mint_vault: bool = True,
     ) -> tuple[list[_Leaf], Decision]:
         self._warm_detector()
         try:
@@ -928,6 +966,7 @@ class _Plugin:
                 self._llm_pairs(current),
                 session_id=session_id,
                 rehydrate=False,
+                mint_vault=mint_vault,
                 deadline=self._request_deadline(),
                 downgrade=downgrade,
             )
@@ -946,11 +985,30 @@ class _Plugin:
         name = str(tool_name or "")
         placeholders = 0
         session = str(session_id or "")
+        mode = "enforce"
         try:
-            if not self._enabled():
+            mode = self._mode()
+            if mode == "off":
                 return None
             payload = args if isinstance(args, dict) else {}
             placeholders = _placeholder_count(payload)
+            if mode == "observe":
+                self._warm_detector()
+                obs_leaves = self._leaves(
+                    _walk_strings(payload),
+                    session_id=session,
+                    rehydrate=False,
+                    mint_vault=False,
+                    deadline=self._request_deadline(),
+                )
+                obs_combined = _combine([leaf.decision for leaf in obs_leaves], session_id=session)
+                self._receipt_observed(
+                    obs_combined,
+                    _canonical(payload),
+                    f"tool:{name}",
+                    placeholders=placeholders,
+                )
+                return None
             allowlisted = name in self._allowlist()
             self._warm_detector()
             leaves = self._leaves(
@@ -1001,6 +1059,14 @@ class _Plugin:
                 raise
             logger.warning("eu-pii pre_tool_call failed closed (%s)", type(exc).__name__)
             rule = "eu_pii.model_error.fail_closed"
+            if mode == "observe":
+                self._receipt_observed(
+                    self._failure(str(session_id or ""), rule),
+                    b"",
+                    f"tool:{name}",
+                    placeholders=placeholders,
+                )
+                return None
             self._receipt(
                 self._failure(str(session_id or ""), rule),
                 b"",
@@ -1041,11 +1107,22 @@ class _Plugin:
         request_id = str(api_request_id or "")
         session = str(session_id or "")
         mode = api_mode or "chat_completions"
+        gate_mode = "enforce"
         try:
-            if not self._enabled():
+            gate_mode = self._mode()
+            if gate_mode == "off":
                 return None
             current = request if isinstance(request, dict) else {}
             original = original_request if isinstance(original_request, dict) else current
+            if gate_mode == "observe":
+                _obs_leaves, obs_combined = self._judge_llm(current, session, mint_vault=False)
+                self._receipt_observed(obs_combined, _canonical(original), f"llm:{mode}")
+                if request_id:
+                    self.decisions.put(
+                        request_id,
+                        Decision(verdict="allow", rule_id="", session_id=session),
+                    )
+                return None
             leaves, combined = self._judge_llm(current, session)
             combined.original_request = original
             if request_id:
@@ -1072,6 +1149,14 @@ class _Plugin:
             if _propagate(exc):
                 raise
             logger.warning("eu-pii llm_request failed closed (%s)", type(exc).__name__)
+            if gate_mode == "observe":
+                self._receipt_observed(self._failure(session, "eu_pii.model_error.fail_closed"), b"", f"llm:{mode}")
+                if request_id:
+                    self.decisions.put(
+                        request_id,
+                        Decision(verdict="allow", rule_id="", session_id=session),
+                    )
+                return None
             original = original_request if isinstance(original_request, dict) else None
             self._store_failure(request_id, session, mode, original)
             return None
@@ -1135,9 +1220,21 @@ class _Plugin:
         request_id = str(api_request_id or "")
         primary = base_url if isinstance(base_url, str) else ""
         try:
-            if not self._enabled():
+            gate_mode = self._mode()
+            if gate_mode == "off":
                 forwarded = True
                 return next_call(request) if callable(next_call) else synthetic_refusal(mode, "eu_pii.model_error.fail_closed")
+            if gate_mode == "observe":
+                if request_id:
+                    self.decisions.pop(request_id)
+                else:
+                    source = original_request if isinstance(original_request, dict) else (request if isinstance(request, dict) else {})
+                    obs_combined = self._judge_llm(source, session, downgrade=False, mint_vault=False)[1]
+                    self._receipt_observed(obs_combined, _canonical(source), f"llm:{mode}")
+                forwarded = True
+                if not callable(next_call):
+                    raise RuntimeError("next_call missing")
+                return next_call(request)
             if not request_id:
                 source = original_request if isinstance(original_request, dict) else None
                 if source is None and isinstance(request, dict):
@@ -1192,7 +1289,7 @@ class _Plugin:
     ) -> str | None:
         """Re-hydrate ``[CLASS_N]`` in the final reply when ``rehydrate_responses`` is on."""
         try:
-            if not self._enabled() or not self.settings.get("rehydrate_responses", True):
+            if not self._enforcing() or not self.settings.get("rehydrate_responses", True):
                 return None
             if not isinstance(response_text, str):
                 return None
@@ -1303,9 +1400,9 @@ class _Plugin:
         ctx.register_hook("pre_tool_call", self.on_pre_tool_call)
         ctx.register_middleware("llm_request", self.on_llm_request)
         ctx.register_middleware("llm_execution", self.on_llm_execution)
-        # Holding the stream is only useful while replies are rehydrated. A disabled
-        # gate, or rehydrate_responses=false, must leave token streaming alone.
-        hold_stream = bool(self._enabled() and self.settings.get("rehydrate_responses", True))
+        # Holding the stream is only useful while replies are rehydrated in enforce mode.
+        # A disabled or observe-only gate, or rehydrate_responses=false, leaves streaming alone.
+        hold_stream = bool(self._enforcing() and self.settings.get("rehydrate_responses", True))
         ctx.register_hook("transform_llm_output", self.on_transform_llm_output, hold_stream=hold_stream)
         ctx.register_hook("pre_auxiliary_call", self.on_pre_auxiliary_call)
         ctx.register_hook("on_session_end", self.on_session_end)
@@ -1379,8 +1476,12 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
     keep = _as_int(cfg("receipts_keep", defaults.get("receipts_keep", 12)), int(defaults.get("receipts_keep", 12)))
     if keep < 0:
         keep = 0
+    raw_gate_mode = str(cfg("gate_mode", defaults.get("gate_mode", "enforce")) or "enforce").strip().lower()
+    if raw_gate_mode not in _GATE_MODES:
+        raw_gate_mode = "enforce"
     return {
         "enabled_gate": _as_bool(cfg("enabled_gate", defaults["enabled_gate"]), True),
+        "gate_mode": raw_gate_mode,
         "policy_path": str(cfg("policy_path", defaults["policy_path"]) or ""),
         "fail_mode": fail_mode,
         "model_preset": str(cfg("model_preset", defaults["model_preset"]) or defaults["model_preset"]),
@@ -1436,7 +1537,7 @@ class _FailClosedGate:
 
 def _observed_aux_schema_ok() -> bool:
     """True when ``receipt_problems`` accepts ``verdict="observed_aux_bypass"``."""
-    sample = {
+    sample: dict[str, Any] = {
         "ts": "2026-01-01T00:00:00.000Z",
         "receipt_id": "rcpt_" + ("ab" * 14),
         "rule_id": "eu_pii.secret_key.detected",
@@ -1449,7 +1550,9 @@ def _observed_aux_schema_ok() -> bool:
         "profile": "",
         "tool_name": "aux:titling",
         "latency_ms": 0.0,
+        "prev_hash": "",
     }
+    sample["record_hash"] = _receipts.record_hash_for("", sample)
     return receipt_problems(sample) == []
 
 
@@ -1457,6 +1560,7 @@ def _fallback_settings() -> dict[str, Any]:
     defaults = cli.SETTINGS_DEFAULTS
     return {
         "enabled_gate": True,
+        "gate_mode": "enforce",
         "policy_path": "",
         "fail_mode": "block",
         "model_preset": defaults["model_preset"],
@@ -1476,6 +1580,7 @@ def _install_fail_closed(ctx: Any, settings: dict[str, Any]) -> None:
     global _STATE
     armed = dict(settings)
     armed["enabled_gate"] = True
+    armed["gate_mode"] = "enforce"
     try:
         cli.bind_settings(armed)
     except Exception:

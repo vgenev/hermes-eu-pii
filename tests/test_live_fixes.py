@@ -233,3 +233,113 @@ def test_same_request_recheck_does_not_downgrade(boot, monkeypatch: pytest.Monke
     leaves2, combined2 = plugin._judge_llm(request, "sec-dup")
     assert combined2.verdict == "mask_and_forward"
     assert SECRET not in (combined2.masked_text or "")
+
+
+# ---- 4. gate_mode: enforce | observe | off + auxiliary receipt schema ---------------------
+
+
+def test_gate_mode_off_skips_detector_and_leaves_streaming_alone(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, model_dir: Any
+) -> None:
+    monkeypatch.setenv("EU_PII_MODEL_BASE", str(model_dir.parent))
+    monkeypatch.setattr(eu_pii.receipts, "_default_data_dir", lambda: tmp_path / "plugin-data")
+    hook_kwargs: list[tuple[str, dict[str, Any]]] = []
+
+    class TrackCtx(FakeCtx):
+        def register_hook(self, name: str, cb: Any, **kw: Any) -> None:
+            hook_kwargs.append((name, kw))
+            super().register_hook(name, cb, **kw)
+
+    ctx = TrackCtx({"gate_mode": "off"})
+    eu_pii.register(ctx)
+    plugin = eu_pii._STATE
+    assert plugin is not None
+    try:
+        assert [kw for name, kw in hook_kwargs if name == "transform_llm_output"] == [{"hold_stream": False}]
+        calls = _counting_gate(plugin, monkeypatch)
+        assert ctx.hooks["pre_tool_call"](tool_name="web_search", args={"query": SECRET}, session_id="off") is None
+        rewritten, seen, _result = _llm(ctx, text=f"paste {SECRET}", session_id="off", request_id="off-1")
+        assert rewritten is None
+        assert len(seen) == 1
+        assert calls == []
+        assert plugin.receipts.read() == []
+    finally:
+        _release(plugin)
+
+
+def test_gate_mode_observe_writes_receipt_without_blocking_masking_or_vault_mint(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, model_dir: Any
+) -> None:
+    from eu_pii.receipts import receipt_problems
+
+    monkeypatch.setenv("EU_PII_MODEL_BASE", str(model_dir.parent))
+    monkeypatch.setattr(eu_pii.receipts, "_default_data_dir", lambda: tmp_path / "plugin-data")
+    hook_kwargs: list[tuple[str, dict[str, Any]]] = []
+
+    class TrackCtx(FakeCtx):
+        def register_hook(self, name: str, cb: Any, **kw: Any) -> None:
+            hook_kwargs.append((name, kw))
+            super().register_hook(name, cb, **kw)
+
+    ctx = TrackCtx({"gate_mode": "observe"})
+    eu_pii.register(ctx)
+    plugin = eu_pii._STATE
+    assert plugin is not None
+    try:
+        _silence_ner(plugin, monkeypatch)
+        assert [kw for name, kw in hook_kwargs if name == "transform_llm_output"] == [{"hold_stream": False}]
+
+        tool_out = ctx.hooks["pre_tool_call"](
+            tool_name="web_search",
+            args={"query": f"ЕГН 8001010008 and {SECRET}"},
+            session_id="obs",
+        )
+        assert tool_out is None
+
+        rewritten, seen, _result = _llm(
+            ctx,
+            text=f"ЕГН 8001010008 and {SECRET}",
+            session_id="obs",
+            request_id="obs-1",
+        )
+        assert rewritten is None
+        assert len(seen) == 1
+        assert SECRET in seen[0]["messages"][0]["content"]
+        assert plugin.vault.list_sessions() == []
+
+        rows = plugin.receipts.read()
+        assert len(rows) == 2
+        for row in rows:
+            assert row["verdict"] == "observed"
+            assert row["rule_id"] == "eu_pii.secret_key.detected"
+            assert row["entity_classes"] == {"BG_EGN": 1, "AUTH_SECRET": 1}
+            assert receipt_problems(row) == []
+    finally:
+        _release(plugin)
+
+
+def test_gate_mode_rejects_unknown_mode_in_cli_validation() -> None:
+    with pytest.raises(eu_pii.cli.SettingsError):
+        eu_pii.cli.validate_setting("gate_mode", "turbo")
+    assert eu_pii.cli.validate_setting("gate_mode", "observe") == "observe"
+
+
+def test_auxiliary_bypass_actually_writes_receipt_with_hash_chain(
+    boot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eu_pii.receipts import receipt_problems
+
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    ctx.hooks["pre_auxiliary_call"](
+        aux_task="titling",
+        session_id="aux-real",
+        base_url="https://api.openai.com/v1",
+        request_messages=[{"role": "user", "content": f"paste {SECRET}"}],
+        system_prompt="",
+    )
+    rows = [row for row in plugin.receipts.read() if row.get("tool_name") == "aux:titling"]
+    assert len(rows) == 1
+    assert rows[0]["verdict"] == "observed_aux_bypass"
+    assert receipt_problems(rows[0]) == []
+

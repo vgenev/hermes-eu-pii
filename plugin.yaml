@@ -28,6 +28,10 @@ config_schema:
     type: boolean
     default: true
     description: "Master switch when plugin is enabled in profile."
+  gate_mode:
+    type: string
+    default: "enforce"
+    description: "Operating mode when enabled_gate is true: 'enforce' (mask/route/block), 'observe' (log receipts only, never modify or block), or 'off'."
   scan_system_prompt:
     type: boolean
     default: false
