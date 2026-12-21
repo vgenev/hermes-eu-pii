@@ -62,7 +62,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "policy_path": "",
     "fail_mode": "block",
     "model_preset": "bardsai-v1",
-    "ner_timeout_ms": 1500,
+    "ner_timeout_ms": 5000,
     "local_base_url": "",
     "local_model": "",
     "local_timeout_s": 60,
@@ -570,7 +570,7 @@ def _gate(settings: Mapping[str, Any]) -> PrivacyGate:
     """A gate for CLI inspection. Callers must not attach a :class:`ReceiptWriter`."""
     policy = _policy(settings)
     preset = str(settings.get("model_preset") or "bardsai-v1")
-    timeout = int(settings.get("ner_timeout_ms") or 1500)
+    timeout = int(settings.get("ner_timeout_ms") or 5000)
     fail_mode = str(settings.get("fail_mode") or policy.fail_mode)
     if fail_mode not in {"block", "route_local"}:
         fail_mode = "block"
@@ -940,7 +940,7 @@ def cmd_fetch_model(args: argparse.Namespace) -> int:
     progress = None if getattr(args, "json", False) else (lambda line: print(line))
     try:
         root = fetch_model(preset, force=bool(args.force), progress=progress)
-        timeout = int(settings.get("ner_timeout_ms") or 1500)
+        timeout = int(settings.get("ner_timeout_ms") or 5000)
         OnnxNerDetector(root, timeout_ms=timeout, preset=preset).detect("Иван живее в София.")
     except ModelVerificationError as exc:
         print(f"eu-pii: fetch-model failed ({exc.reason})", file=sys.stderr)

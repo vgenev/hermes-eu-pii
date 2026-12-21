@@ -118,6 +118,24 @@ def test_gate_deadline_fails_closed_even_when_the_detector_overruns() -> None:
     assert time.perf_counter() - started < 0.6
 
 
+def test_cold_model_load_is_not_counted_against_the_budget(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, plugin = boot({"ner_timeout_ms": 120})
+
+    class ColdLoader:
+        timeout_ms = 120
+
+        def warm(self) -> None:
+            time.sleep(0.25)
+
+        def detect(self, text: str, *, deadline: float | None = None) -> list[Any]:
+            return []
+
+    monkeypatch.setattr(plugin.gate, "detector", ColdLoader())
+    rewritten, seen, _result = _llm(ctx, text="hello there", session_id="warm", request_id="warm-1")
+    assert rewritten is None
+    assert len(seen) == 1, "the cold model load ran inside the request budget"
+
+
 def test_request_deadline_stops_the_next_leaf(boot, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx, plugin = boot({"ner_timeout_ms": 150})
 
@@ -127,6 +145,7 @@ def test_request_deadline_stops_the_next_leaf(boot, monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(plugin.gate.detector, "detect", slow_detect)
     messages = [{"role": "user", "content": f"leaf {i} text"} for i in range(6)]
+    plugin._warm_detector()  # one-time model load, outside the request budget
     started = time.perf_counter()
     result = _llm(
         ctx,

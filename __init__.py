@@ -550,19 +550,37 @@ class _Plugin:
     def _scan_system_prompt(self) -> bool:
         return bool(self.settings.get("scan_system_prompt", False))
 
+    def _warm_detector(self) -> None:
+        """Load the model before the request budget starts.
+
+        A cold load is ~0.9 s of ONNX init and verification. Counting it inside
+        ``ner_timeout_ms`` made the first request after a plugin load fail closed
+        with zero entities. The detector's own lock makes this safe on every
+        request (a no-op once loaded); a missing or corrupt model still fails
+        closed in ``decide()``.
+        """
+        detector = getattr(self.gate, "detector", None)
+        warm = getattr(detector, "warm", None)
+        if callable(warm):
+            try:
+                warm()
+            except Exception:
+                pass
+
     def _request_deadline(self) -> float:
         """Absolute ``perf_counter`` limit for one ``llm_request`` or tool scan.
 
         ``ner_timeout_ms`` is the budget for the whole request. Each leaf used to
         start its own window, so a chat summed many almost-budget scans.
         """
-        raw = self.settings.get("ner_timeout_ms", 1500)
+        fallback = int(cli.SETTINGS_DEFAULTS.get("ner_timeout_ms", 5000))
+        raw = self.settings.get("ner_timeout_ms", fallback)
         try:
             timeout_ms = int(raw)
         except (TypeError, ValueError):
-            timeout_ms = 1500
+            timeout_ms = fallback
         if timeout_ms <= 0:
-            timeout_ms = 1500
+            timeout_ms = fallback
         return time.perf_counter() + (timeout_ms / 1000.0)
 
     def _timeout_decision(self, session_id: str) -> Decision:
@@ -904,6 +922,7 @@ class _Plugin:
         *,
         downgrade: bool = True,
     ) -> tuple[list[_Leaf], Decision]:
+        self._warm_detector()
         try:
             leaves = self._leaves(
                 self._llm_pairs(current),
@@ -933,6 +952,7 @@ class _Plugin:
             payload = args if isinstance(args, dict) else {}
             placeholders = _placeholder_count(payload)
             allowlisted = name in self._allowlist()
+            self._warm_detector()
             leaves = self._leaves(
                 _walk_strings(payload),
                 session_id=session,
