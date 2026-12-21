@@ -403,6 +403,14 @@ def _shape_fill_id(tokenizer: Any) -> int:
     return 1
 
 
+def _valid_ner_span(entity_class: str, raw: str) -> bool:
+    """Filter out obvious non-code NER guesses on high-severity numeric classes."""
+    if entity_class == "PAYMENT_CARD_SECURITY":
+        digits = sum(ch.isdecimal() for ch in raw)
+        return 3 <= digits <= 4 and all(ch.isdecimal() or ch in " -" for ch in raw)
+    return True
+
+
 def _decode_spans(text: str, tokens: list[tuple[int, int, Any, Any]], classes: list[str]) -> list[DetectedSpan]:
     """Split on the §3.2 delimiter set, score each word from its content tokens, then merge.
 
@@ -464,6 +472,8 @@ def _decode_spans(text: str, tokens: list[tuple[int, int, Any, Any]], classes: l
         if start >= end:
             continue
         if text[start].isspace() or text[end - 1].isspace():
+            continue
+        if not _valid_ner_span(word.entity_class, text[start:end]):
             continue
         mean = np.mean(np.stack(word.vectors, axis=0), axis=0)
         cls = classes.index(word.entity_class) + 1

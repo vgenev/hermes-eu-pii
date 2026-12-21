@@ -76,6 +76,7 @@ from .transports import (
     synthetic_refusal,
     _walk_strings,
     _llm_text_leaves,
+    _llm_leaf_entries,
     _masked_json_text,
     _json_unicode_container,
     _post_local_chat,
@@ -638,12 +639,12 @@ class _Plugin:
         return self._failure(session_id, "eu_pii.model_timeout.fail_closed")
 
     def _mask_seen_secret(self, session_id: str, text: str, cached: Decision) -> str:
-        """Scrubbed text for a secret block that is already in the leaf cache.
+        """Scrubbed text for a ``block`` decision that is already in the leaf cache.
 
-        A leaf whose only masking spans are ``eu_pii.secret_*`` is rebuilt with
-        ``stable_token`` so the same raw value keeps one ``[SECRET_N]``. That token
-        is not a vault entry. Mixed leaves keep the scrub the first decision already
-        produced (other classes must not be reminted).
+        A leaf whose only masking spans are ``Action.BLOCK`` rules (``AUTH_SECRET``,
+        ``PAYMENT_CARD_SECURITY``, …) is rebuilt with ``stable_token`` so the same raw
+        value keeps one ``[SECRET_N]`` / ``[CVV_N]``. That token is not a vault entry.
+        Mixed leaves keep the scrub the first decision already produced.
         """
         fallback = cached.masked_text if isinstance(cached.masked_text, str) else text
         policy = getattr(self.gate, "policy", None)
@@ -651,32 +652,32 @@ class _Plugin:
         action_for = getattr(policy, "action_for", None)
         if not callable(rule_for) or not callable(action_for):
             return fallback
-        secret_spans = []
+        block_spans: list[tuple[Any, str]] = []
         for span in cached.spans:
             try:
                 action = action_for(span.entity_class)
-                rule_id = str(rule_for(span.entity_class).rule_id)
+                prefix = str(rule_for(span.entity_class).placeholder or "SECRET")
             except Exception:
                 return fallback
             if action < Action.MASK_AND_FORWARD:
                 continue
-            if not rule_id.startswith("eu_pii.secret_"):
+            if action != Action.BLOCK:
                 return fallback
             if span.start < 0 or span.end > len(text) or span.start >= span.end:
                 return fallback
-            secret_spans.append(span)
-        if not secret_spans:
+            block_spans.append((span, prefix))
+        if not block_spans:
             return fallback
         masked = text
 
         def _taken(token: str) -> bool:
             return self.vault.rehydrate(session_id, token) != token
 
-        for span in sorted(secret_spans, key=lambda item: item.start, reverse=True):
+        for span, prefix in sorted(block_spans, key=lambda item: item[0].start, reverse=True):
             raw = text[span.start : span.end]
             if not raw:
                 return fallback
-            token = self.leaf_cache.stable_token(session_id, "SECRET", raw, taken=_taken)
+            token = self.leaf_cache.stable_token(session_id, prefix, raw, taken=_taken)
             masked = masked[: span.start] + token + masked[span.end :]
         return masked
 
@@ -688,15 +689,15 @@ class _Plugin:
         *,
         text: str | None,
     ) -> Decision:
-        """A cached secret ``block`` becomes ``mask_and_forward`` for the rest of the session.
+        """A cached ``block`` becomes ``mask_and_forward`` once it moves into session history.
 
-        The first time the leaf is seen it is not in the cache, and ``AUTH_SECRET``
-        still blocks. A later request would otherwise keep refusing the whole
-        session. ``rule_id`` stays ``eu_pii.secret_key.detected`` (the policy has no
-        second id). Other blocks, including Art. 9 ``route_local``, are unchanged.
+        The first time the leaf is seen it is not in the cache, and ``AUTH_SECRET`` /
+        ``PAYMENT_CARD_SECURITY`` still block. A later request would otherwise keep
+        refusing the whole session. ``route_local`` and ``fail_closed`` decisions are
+        left untouched here.
         """
         rule = str(cached.rule_id or "")
-        if cached.fail_closed or cached.verdict != "block" or not rule.startswith("eu_pii.secret_"):
+        if cached.fail_closed or cached.verdict != "block":
             return cached
         if self.leaf_cache.is_fresh(session_id, key):
             # Decided in this same request (a duplicate leaf, or the execution hook
@@ -709,6 +710,40 @@ class _Plugin:
         downgraded = replace(cached, verdict="mask_and_forward", masked_text=masked, rule_id=rule)
         self.leaf_cache.put(session_id, key, downgraded)
         return downgraded
+
+    def _has_local_route(self, primary_base_url: str = "") -> bool:
+        if is_local_endpoint(primary_base_url or ""):
+            return True
+        configured = str(self.settings.get("local_base_url") or "").strip()
+        return bool(configured) and is_local_endpoint(configured)
+
+    def _scrub_token_for_history(self, session_id: str, prefix: str, raw: str) -> str:
+        def _taken(token: str) -> bool:
+            return self.vault.rehydrate(session_id, token) != token
+
+        return self.leaf_cache.stable_token(session_id, prefix, raw, taken=_taken)
+
+    def _call_decide_historical(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        mint_vault: bool,
+    ) -> Decision:
+        decide_hist = getattr(self.gate, "decide_historical", None)
+        if callable(decide_hist):
+            return decide_hist(
+                text,
+                session_id=session_id,
+                mint_vault=mint_vault,
+                scrub_token_fn=lambda prefix, raw: self._scrub_token_for_history(session_id, prefix, raw),
+            )
+        # Fallback for custom/mocked gates without decide_historical.
+        decision = self._call_decide(text, session_id=session_id, mint_vault=mint_vault, deadline=None)
+        if decision.verdict in {"block", "route_local"} and not decision.fail_closed:
+            masked = decision.masked_text if isinstance(decision.masked_text, str) else _REDACTED
+            return replace(decision, verdict="mask_and_forward", masked_text=masked)
+        return decision
 
     def _call_decide(
         self,
@@ -736,14 +771,29 @@ class _Plugin:
         mint_vault: bool,
         deadline: float | None = None,
         downgrade: bool = True,
+        historical: bool = False,
+        local_available: bool = False,
     ) -> Decision:
         key = _sha256_text(text)
         if mint_vault:
             cached = self.leaf_cache.get(session_id, key)
             if cached is not None:
-                if not downgrade:
-                    return cached
-                return self._downgrade_seen_secret(session_id, key, cached, text=text)
+                if downgrade:
+                    cached = self._downgrade_seen_secret(session_id, key, cached, text=text)
+                if historical and cached.verdict == "route_local" and not local_available and not cached.fail_closed:
+                    masked = cached.masked_text if isinstance(cached.masked_text, str) else _REDACTED
+                    return replace(cached, verdict="mask_and_forward", masked_text=masked)
+                return cached
+            if historical:
+                hist_key = "hist:" + key
+                hist_cached = self.leaf_cache.get(session_id, hist_key)
+                if hist_cached is not None:
+                    return hist_cached
+        if historical:
+            decision = self._call_decide_historical(text, session_id=session_id, mint_vault=mint_vault)
+            if mint_vault:
+                self.leaf_cache.put(session_id, "hist:" + key, decision)
+            return decision
         # Past the request budget, do not start another leaf. The in-flight scan is
         # the detector's job; this stops the next one from running a second budget.
         if deadline is not None and time.perf_counter() >= deadline:
@@ -766,6 +816,8 @@ class _Plugin:
         mint_vault: bool,
         deadline: float | None = None,
         downgrade: bool = True,
+        historical: bool = False,
+        local_available: bool = False,
     ) -> tuple[Any, list[Decision]]:
         """Mask nested ``\\u`` JSON strings. Plain strings stay for the parent document scan.
 
@@ -783,6 +835,8 @@ class _Plugin:
                 mint_vault=mint_vault,
                 deadline=deadline,
                 downgrade=downgrade,
+                historical=historical,
+                local_available=local_available,
             )
             try:
                 encoded = json.dumps(prepared, ensure_ascii=False)
@@ -794,6 +848,8 @@ class _Plugin:
                 mint_vault=mint_vault,
                 deadline=deadline,
                 downgrade=downgrade,
+                historical=historical,
+                local_available=local_available,
             )
             decisions.append(decision)
             replacement, changed = _masked_json_text(encoded, decision)
@@ -810,6 +866,8 @@ class _Plugin:
                     mint_vault=mint_vault,
                     deadline=deadline,
                     downgrade=downgrade,
+                    historical=historical,
+                    local_available=local_available,
                 )
                 rewritten.append(new_item)
                 decisions.extend(item_decisions)
@@ -824,6 +882,8 @@ class _Plugin:
                     mint_vault=mint_vault,
                     deadline=deadline,
                     downgrade=downgrade,
+                    historical=historical,
+                    local_available=local_available,
                 )
                 rewritten_dict[key] = new_item
                 decisions.extend(item_decisions)
@@ -840,6 +900,8 @@ class _Plugin:
         mint_vault: bool,
         deadline: float | None = None,
         downgrade: bool = True,
+        historical: bool = False,
+        local_available: bool = False,
     ) -> _Leaf | None:
         """One leaf for a ``\\u``-escaped JSON string, or ``None`` to scan ``scanned`` raw."""
         key = path[-1] if path else None
@@ -858,13 +920,22 @@ class _Plugin:
                 # Keep the scrubbed ``masked_text``; do not reslice the escaped leaf.
                 if downgrade:
                     cached = self._downgrade_seen_secret(session_id, cache_key, cached, text=None)
+                if historical and cached.verdict == "route_local" and not local_available and not cached.fail_closed:
+                    masked = cached.masked_text if isinstance(cached.masked_text, str) else _REDACTED
+                    cached = replace(cached, verdict="mask_and_forward", masked_text=masked)
                 return _Leaf(path, text, scanned, cached)
+            if historical:
+                hist_cached = self.leaf_cache.get(session_id, "hist:" + cache_key)
+                if hist_cached is not None:
+                    return _Leaf(path, text, scanned, hist_cached)
         prepared, decisions = self._decode_nested_json(
             parsed,
             session_id=session_id,
             mint_vault=mint_vault,
             deadline=deadline,
             downgrade=downgrade,
+            historical=historical,
+            local_available=local_available,
         )
         try:
             document = json.dumps(prepared, ensure_ascii=False)
@@ -878,6 +949,8 @@ class _Plugin:
             mint_vault=mint_vault,
             deadline=deadline,
             downgrade=downgrade,
+            historical=historical,
+            local_available=local_available,
         )
         decisions.append(decision)
         combined = _combine(decisions, session_id=session_id)
@@ -889,38 +962,52 @@ class _Plugin:
         else:
             combined.masked_text = text
         if mint_vault:
-            self.leaf_cache.put(session_id, cache_key, combined)
+            store_key = ("hist:" + cache_key) if historical else cache_key
+            self.leaf_cache.put(session_id, store_key, combined)
         return _Leaf(path, text, scanned, combined)
 
     def _leaves(
         self,
-        pairs: list[tuple[tuple[Any, ...], str]],
+        pairs: list[tuple[tuple[Any, ...], str] | tuple[tuple[Any, ...], str, bool]],
         *,
         session_id: str,
         rehydrate: bool,
         mint_vault: bool = True,
         deadline: float | None = None,
         downgrade: bool = True,
+        local_available: bool = False,
     ) -> list[_Leaf]:
-        prepared: list[tuple[tuple[Any, ...], str, str]] = []
-        for path, text in pairs:
+        prepared: list[tuple[tuple[Any, ...], str, str, bool]] = []
+        for entry in pairs:
+            if len(entry) == 3:
+                path, text, is_hist = entry[0], entry[1], bool(entry[2])
+            else:
+                path, text, is_hist = entry[0], entry[1], False
             scanned = self.vault.rehydrate(session_id, text) if rehydrate else text
-            prepared.append((path, text, scanned))
+            prepared.append((path, text, scanned, is_hist))
         # Pin every leaf this request will read before the first miss ``put``.
         # Walking oldest-first otherwise evicts the still-cached tail when a
         # changed leaf in the middle misses and the cap is already full.
         if mint_vault:
-            for path, _text, scanned in prepared:
-                self.leaf_cache.protect(session_id, _sha256_text(scanned))
+            for path, _text, scanned, is_hist in prepared:
+                digest = _sha256_text(scanned)
+                self.leaf_cache.protect(session_id, digest)
+                if is_hist:
+                    self.leaf_cache.protect(session_id, "hist:" + digest)
                 leaf_key = path[-1] if path else None
                 if (
                     isinstance(leaf_key, str)
                     and leaf_key in _JSON_TEXT_KEYS
                     and _json_unicode_container(scanned) is not None
                 ):
-                    self.leaf_cache.protect(session_id, "json:" + _sha256_text(scanned))
+                    self.leaf_cache.protect(session_id, "json:" + digest)
+                    if is_hist:
+                        self.leaf_cache.protect(session_id, "hist:json:" + digest)
         leaves: list[_Leaf] = []
-        for path, text, scanned in prepared:
+        for path, text, scanned, is_hist in prepared:
+            if not is_hist and deadline is not None and time.perf_counter() >= deadline:
+                leaves.append(_Leaf(path, text, scanned, self._timeout_decision(session_id)))
+                break
             json_leaf = self._leaf_from_json_unicode(
                 path,
                 text,
@@ -929,9 +1016,13 @@ class _Plugin:
                 mint_vault=mint_vault,
                 deadline=deadline,
                 downgrade=downgrade,
+                historical=is_hist,
+                local_available=local_available,
             )
             if json_leaf is not None:
                 leaves.append(json_leaf)
+                if not is_hist and json_leaf.decision.fail_closed and json_leaf.decision.rule_id == "eu_pii.model_timeout.fail_closed":
+                    break
                 continue
             decision = self._cached_decide(
                 scanned,
@@ -939,18 +1030,16 @@ class _Plugin:
                 mint_vault=mint_vault,
                 deadline=deadline,
                 downgrade=downgrade,
+                historical=is_hist,
+                local_available=local_available,
             )
             leaves.append(_Leaf(path, text, scanned, decision))
+            if not is_hist and decision.fail_closed and decision.rule_id == "eu_pii.model_timeout.fail_closed":
+                break
         return leaves
 
-    def _llm_pairs(self, current: Mapping[str, Any]) -> list[tuple[tuple[Any, ...], str]]:
-        scan_system = self._scan_system_prompt()
-        pairs: list[tuple[tuple[Any, ...], str]] = []
-        for key in _SCAN_KEYS:
-            if key not in current:
-                continue
-            pairs.extend(_llm_text_leaves(current[key], (key,), scan_system_prompt=scan_system))
-        return pairs
+    def _llm_pairs(self, current: Mapping[str, Any]) -> list[tuple[tuple[Any, ...], str, bool]]:
+        return _llm_leaf_entries(current, scan_system_prompt=self._scan_system_prompt(), keys=_SCAN_KEYS)
 
     def _judge_llm(
         self,
@@ -959,6 +1048,7 @@ class _Plugin:
         *,
         downgrade: bool = True,
         mint_vault: bool = True,
+        primary_base_url: str = "",
     ) -> tuple[list[_Leaf], Decision]:
         self._warm_detector()
         try:
@@ -969,6 +1059,7 @@ class _Plugin:
                 mint_vault=mint_vault,
                 deadline=self._request_deadline(),
                 downgrade=downgrade,
+                local_available=self._has_local_route(primary_base_url),
             )
             return leaves, _combine([leaf.decision for leaf in leaves], session_id=session_id)
         finally:
@@ -1103,7 +1194,7 @@ class _Plugin:
         uses it to skip a local hop when that endpoint is already local. An empty
         ``api_request_id`` is not cached: concurrent calls would share the key ``""``.
         """
-        del base_url  # execution reads the same kwarg Hermes passes to both middleware hooks
+        primary = base_url if isinstance(base_url, str) else ""
         request_id = str(api_request_id or "")
         session = str(session_id or "")
         mode = api_mode or "chat_completions"
@@ -1115,7 +1206,9 @@ class _Plugin:
             current = request if isinstance(request, dict) else {}
             original = original_request if isinstance(original_request, dict) else current
             if gate_mode == "observe":
-                _obs_leaves, obs_combined = self._judge_llm(current, session, mint_vault=False)
+                _obs_leaves, obs_combined = self._judge_llm(
+                    current, session, mint_vault=False, primary_base_url=primary
+                )
                 self._receipt_observed(obs_combined, _canonical(original), f"llm:{mode}")
                 if request_id:
                     self.decisions.put(
@@ -1123,7 +1216,7 @@ class _Plugin:
                         Decision(verdict="allow", rule_id="", session_id=session),
                     )
                 return None
-            leaves, combined = self._judge_llm(current, session)
+            leaves, combined = self._judge_llm(current, session, primary_base_url=primary)
             combined.original_request = original
             if request_id:
                 self.decisions.put(request_id, combined)
@@ -1229,7 +1322,9 @@ class _Plugin:
                     self.decisions.pop(request_id)
                 else:
                     source = original_request if isinstance(original_request, dict) else (request if isinstance(request, dict) else {})
-                    obs_combined = self._judge_llm(source, session, downgrade=False, mint_vault=False)[1]
+                    obs_combined = self._judge_llm(
+                        source, session, downgrade=False, mint_vault=False, primary_base_url=primary
+                    )[1]
                     self._receipt_observed(obs_combined, _canonical(source), f"llm:{mode}")
                 forwarded = True
                 if not callable(next_call):
@@ -1241,7 +1336,9 @@ class _Plugin:
                     source = request
                 if not isinstance(source, dict):
                     source = {}
-                decision = self._judge_llm(source, session, downgrade=False)[1]
+                decision = self._judge_llm(
+                    source, session, downgrade=False, primary_base_url=primary
+                )[1]
                 decision.original_request = source
             else:
                 decision = self.decisions.pop(request_id)
@@ -1320,16 +1417,31 @@ class _Plugin:
             if is_local_endpoint(base_url or ""):
                 return None
             session = str(session_id or "")
-            pairs = (
-                _llm_text_leaves(request_messages, scan_system_prompt=self._scan_system_prompt())
-                if request_messages is not None
-                else []
-            )
-            if isinstance(system_prompt, str) and system_prompt:
-                pairs.append((("system_prompt",), system_prompt))
+            if isinstance(request_messages, (list, tuple)):
+                pairs: list[tuple[tuple[Any, ...], str] | tuple[tuple[Any, ...], str, bool]] = list(
+                    _llm_leaf_entries(
+                        {"messages": request_messages},
+                        scan_system_prompt=self._scan_system_prompt(),
+                        keys=("messages",),
+                    )
+                )
+            elif request_messages is not None:
+                pairs = list(_llm_text_leaves(request_messages, scan_system_prompt=self._scan_system_prompt()))
+            else:
+                pairs = []
+            if isinstance(system_prompt, str) and system_prompt and self._scan_system_prompt():
+                pairs.append((("system_prompt",), system_prompt, False))
+            self._warm_detector()
+            aux_deadline = min(self._request_deadline(), time.perf_counter() + 0.5)
             # Watch only. mint_vault=False (when the gate accepts it) so an aux preview
             # does not create SessionVault entries for text this hook cannot block.
-            leaves = self._leaves(pairs, session_id=session, rehydrate=False, mint_vault=False)
+            leaves = self._leaves(
+                pairs,
+                session_id=session,
+                rehydrate=False,
+                mint_vault=False,
+                deadline=aux_deadline,
+            )
             if not leaves:
                 return None
             combined = _combine([leaf.decision for leaf in leaves], session_id=session)

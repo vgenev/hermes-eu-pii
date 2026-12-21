@@ -756,6 +756,22 @@ class SessionVault:
             ranked.sort(key=lambda item: (item[0], item[1], item[2]))
             return [(token, raw) for _prefix, _number, token, raw in ranked]
 
+    def forward_items(self, session_id: str) -> list[tuple[str, str, str]]:
+        """Known ``(prefix, raw_value, token)`` triples for ``session_id``, longest raw first."""
+        if not session_id:
+            return []
+        with self._lock:
+            session = self._get_session(session_id, time.monotonic(), create=False)
+            if session is None or not session.forward:
+                return []
+            items = [
+                (prefix, raw, token)
+                for (prefix, raw), token in session.forward.items()
+                if raw
+            ]
+        items.sort(key=lambda item: len(item[1]), reverse=True)
+        return items
+
     def purge(self, session_id: str | None = None) -> int:
         """Delete one session, or every session when ``session_id`` is ``None``.
 
@@ -1244,6 +1260,140 @@ class PrivacyGate:
             started=started,
             session_id=session_id,
             model_rev=self._model_rev(model_rev),
+        )
+
+    def decide_historical(
+        self,
+        text: Any,
+        *,
+        session_id: str = "",
+        model_rev: str = "",
+        mint_vault: bool = True,
+        scrub_token_fn: Any = None,
+    ) -> Decision:
+        """Deterministic O(len(text)) wire scrub for already-persisted historical leaves.
+
+        Runs Tier-1 deterministic spans + existing :class:`SessionVault` literal replay
+        without invoking ONNX. ``mask_and_forward`` spans keep reversible placeholders;
+        any ``block`` or ``route_local`` span in historical text is scrubbed on the wire
+        with a non-vault ``[PREFIX_N]`` token and capped at ``verdict="mask_and_forward"``
+        so stale transcript history never deadlocks a new turn.
+        """
+        started = time.perf_counter()
+        text = _coerce_text(text)
+        if text == "":
+            return Decision(
+                verdict="allow",
+                rule_id="",
+                entity_classes={},
+                spans=(),
+                masked_text="",
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                session_id=session_id,
+                model_rev=self._model_rev(model_rev),
+                fail_closed=False,
+            )
+        protected = [(match.start(), match.end()) for match in PLACEHOLDER_RE.finditer(text)]
+        raw_spans = [
+            span
+            for span in find_spans(text)
+            if 0 <= span.start < span.end <= len(text)
+            and not _overlaps_protected(span.start, span.end, protected)
+        ]
+        spans = resolve_overlaps(raw_spans, self.policy, text)
+
+        occupied = list(protected) + [(span.start, span.end) for span in spans]
+        vault_splices: list[tuple[int, int, str]] = []
+        for _prefix, raw_val, existing_token in self.vault.forward_items(session_id):
+            pos = text.find(raw_val)
+            while pos != -1:
+                end = pos + len(raw_val)
+                if not _overlaps_protected(pos, end, occupied):
+                    vault_splices.append((pos, end, existing_token))
+                    occupied.append((pos, end))
+                pos = text.find(raw_val, end)
+
+        counts: dict[str, int] = {}
+        for span in spans:
+            counts[span.entity_class] = counts.get(span.entity_class, 0) + 1
+
+        staged: dict[tuple[str, str], str] = {}
+        staged_counts: dict[str, int] = {}
+
+        def dry_token(prefix: str, raw: str, *, stable: bool) -> str:
+            if stable:
+                found = staged.get((prefix, raw))
+                if found is not None:
+                    return found
+            number = staged_counts.get(prefix, 0) + 1
+            token = f"[{prefix}_{number}]"
+            staged_counts[prefix] = number
+            if stable:
+                staged[(prefix, raw)] = token
+            return token
+
+        edits: list[tuple[int, int, str]] = list(vault_splices)
+        active_spans: list[DetectedSpan] = []
+        for span in spans:
+            action = self.policy.action_for(span.entity_class)
+            if action < Action.MASK_AND_FORWARD:
+                continue
+            active_spans.append(span)
+            raw = text[span.start : span.end]
+            prefix = self.policy.rule_for(span.entity_class).placeholder
+            if not mint_vault:
+                token = dry_token(prefix, raw, stable=(action == Action.MASK_AND_FORWARD))
+            elif action == Action.MASK_AND_FORWARD:
+                token = self.vault.get_or_mint(session_id, prefix, raw)
+            elif callable(scrub_token_fn):
+                token = scrub_token_fn(prefix, raw)
+            else:
+                token = self.vault.scrub_token(session_id, prefix)
+            edits.append((span.start, span.end, token))
+
+        if not edits:
+            return Decision(
+                verdict="allow",
+                rule_id="",
+                entity_classes=counts,
+                spans=tuple(spans),
+                masked_text=text,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                session_id=session_id,
+                model_rev=self._model_rev(model_rev),
+                fail_closed=False,
+            )
+
+        masked = text
+        for start_i, end_i, token in sorted(edits, key=lambda item: item[0], reverse=True):
+            masked = masked[:start_i] + token + masked[end_i:]
+
+        if active_spans:
+            top_action = max(self.policy.action_for(span.entity_class) for span in active_spans)
+            winners = [
+                span for span in active_spans if self.policy.action_for(span.entity_class) == top_action
+            ]
+            winners.sort(
+                key=lambda span: (
+                    span.tier,
+                    self.policy.rule_for(span.entity_class).rule_id,
+                    span.start,
+                )
+            )
+            rule_id = self.policy.rule_for(winners[0].entity_class).rule_id
+        else:
+            rule_id = "eu_pii.person_name.detected"
+
+        return Decision(
+            verdict="mask_and_forward",
+            rule_id=rule_id,
+            entity_classes=counts,
+            spans=tuple(spans),
+            masked_text=masked,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            session_id=session_id,
+            model_rev=self._model_rev(model_rev),
+            fail_closed=False,
         )
 
     def mask(self, text: str, session_id: str = "") -> str:

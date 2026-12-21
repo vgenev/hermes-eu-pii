@@ -343,3 +343,160 @@ def test_auxiliary_bypass_actually_writes_receipt_with_hash_chain(
     assert rows[0]["verdict"] == "observed_aux_bypass"
     assert receipt_problems(rows[0]) == []
 
+
+# ---- 5. historical vs active turn split (330 KB cold session + CVV/Art.9 history) ---------
+
+
+def test_cold_330kb_history_with_secrets_cvv_and_compaction_runs_fast_without_blocking(
+    boot,
+) -> None:
+    """Reproduces the exact local-77bb09... failure shape on a cold cache:
+    57 KB compaction block + 195 historical code/tool messages containing secrets,
+    CVVs, EGNs, and health fixture text + 1 clean active user message.
+    """
+    ctx, plugin = boot({"ner_timeout_ms": 5000})
+    plugin._warm_detector()
+
+    compaction = (
+        "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted.\n"
+        + ("Historical summary line discussing architecture and tests. " * 950)
+    )
+    messages: list[dict[str, str]] = [{"role": "user", "content": compaction}]
+    for idx in range(95):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": f"Turn {idx}: inspected fixture CVV: 123 and token {SECRET} plus ЕГН 8001010008.",
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "content": (
+                    f"Tool output {idx}: Пациент Иван Георгиев, диагноза инсулинозависим захарен диабет. "
+                    + ("padding log line with clean build output 200 OK; " * 55)
+                ),
+            }
+        )
+    # Active user turn is clean:
+    messages.append({"role": "user", "content": "so switch it on again?"})
+    total_chars = sum(len(m["content"]) for m in messages)
+    assert total_chars >= 300_000
+
+    started = time.perf_counter()
+    rewritten, seen, _result = _llm(
+        ctx,
+        text="",
+        session_id="cold-330k",
+        request_id="cold-330k-1",
+        request={"messages": messages},
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+    assert len(seen) == 1, f"cold 330 KB history blocked instead of scrubbing (elapsed={elapsed_ms:.1f}ms)"
+    assert elapsed_ms < 500.0, f"expected <500ms without historical ONNX scan, got {elapsed_ms:.1f}ms"
+    assert rewritten is not None
+    sent_messages = rewritten["request"]["messages"]
+    blob = "\n".join(m["content"] for m in sent_messages)
+    assert SECRET not in blob
+    assert "CVV: 123" not in blob
+    assert "8001010008" not in blob
+    assert sent_messages[-1]["content"] == "so switch it on again?"
+
+
+def test_active_turn_secret_and_art9_still_block_after_clean_or_dirty_history(boot) -> None:
+    ctx, plugin = boot({"ner_timeout_ms": 5000})
+    plugin._warm_detector()
+
+    # Active user message has a fresh secret -> MUST hard-block.
+    req_secret = {
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi there"},
+            {"role": "user", "content": f"here is my live key {SECRET}"},
+        ]
+    }
+    _rewritten, seen, result = _llm(
+        ctx, text="", session_id="active-check", request_id="act-1", request=req_secret
+    )
+    assert seen == []
+    assert "eu_pii.secret_key.detected" in result.choices[0].message.content
+
+    # Active tool output in the current turn has Art. 9 health data (no local_base_url) -> MUST fail closed.
+    req_tool_art9 = {
+        "messages": [
+            {"role": "user", "content": "read patient note"},
+            {"role": "assistant", "content": "reading"},
+            {
+                "role": "user",
+                "content": "now check the latest lab file",
+            },
+            {"role": "assistant", "content": ""},
+            {
+                "role": "tool",
+                "content": "Пациентът Иван Георгиев — диагноза инсулинозависим захарен диабет.",
+            },
+        ]
+    }
+    _rewritten2, seen2, result2 = _llm(
+        ctx, text="", session_id="active-check", request_id="act-2", request=req_tool_art9
+    )
+    assert seen2 == []
+    assert "eu_pii.route_local_unavailable.fail_closed" in result2.choices[0].message.content
+
+
+def test_cvv_seen_in_history_is_scrubbed_not_reblocked(
+    boot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx, plugin = boot()
+    _silence_ner(plugin, monkeypatch)
+    # Turn 1: user sends CVV -> blocks.
+    _rewritten, seen, result = _llm(ctx, text="CVV: 123", session_id="cvv-hist", request_id="cvv-1")
+    assert seen == []
+    assert "eu_pii.payment_cvv.detected" in result.choices[0].message.content
+
+    # Turn 2: CVV: 123 is now in history -> scrubbed as [CVV_1], not re-blocked, not in vault.
+    rewritten2, seen2, _result2 = _llm(ctx, text="CVV: 123", session_id="cvv-hist", request_id="cvv-2")
+    assert len(seen2) == 1
+    masked = rewritten2["request"]["messages"][0]["content"]
+    assert "123" not in masked
+    assert "[CVV_1]" in masked
+    assert plugin.vault.rehydrate("cvv-hist", "[CVV_1]") == "[CVV_1]"
+
+
+def test_onnx_ner_ignores_non_digit_payment_card_security_hallucinations() -> None:
+    import numpy as np
+    from eu_pii.onnx_ner import _decode_spans
+
+    classes = ["PAYMENT_CARD_SECURITY"]
+    # High-confidence PAYMENT_CARD_SECURITY on non-digit word "port" -> rejected.
+    probs = np.array([0.01, 0.99], dtype=np.float64)
+    begins = np.array([0.99], dtype=np.float64)
+    assert _decode_spans("open port now", [(5, 9, probs, begins)], classes) == []
+    # 3-digit code -> accepted.
+    spans = _decode_spans("code 842 now", [(5, 8, probs, begins)], classes)
+    assert len(spans) == 1 and spans[0].entity_class == "PAYMENT_CARD_SECURITY"
+
+
+def test_auxiliary_call_on_huge_history_stays_bounded(boot) -> None:
+    ctx, plugin = boot({"ner_timeout_ms": 5000})
+    plugin._warm_detector()
+    huge_history = [
+        {"role": "user", "content": f"old turn {i}: " + ("clean log line " * 120)}
+        for i in range(100)
+    ] + [
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": f"latest message with {SECRET}"},
+    ]
+    started = time.perf_counter()
+    ctx.hooks["pre_auxiliary_call"](
+        aux_task="compression",
+        session_id="aux-fast",
+        base_url="https://api.openai.com/v1",
+        request_messages=huge_history,
+        system_prompt="",
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    assert elapsed_ms < 600.0, f"auxiliary call took {elapsed_ms:.1f}ms on huge history"
+
+
