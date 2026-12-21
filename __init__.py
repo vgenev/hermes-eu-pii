@@ -446,16 +446,34 @@ class _Plugin:
         receipts: ReceiptWriter,
     ) -> None:
         self.settings = settings
+        self.ctx: Any = None
         self.gate = gate
         self.vault = vault
         self.receipts = receipts
         self.decisions = _DecisionCache()
         self.leaf_cache = _LeafDecisionCache()
 
+    def _live_setting(self, key: str, default: Any) -> Any:
+        """Read a setting from the host's live config when it exposes one.
+
+        The desktop mode switch and ``hermes config set`` rewrite the config file
+        without reloading the plugin. ``ctx.get_config`` re-reads that file, so the
+        mode below follows the switch on the next request instead of waiting for a
+        gateway restart. Tests and hosts without ``get_config`` keep the snapshot.
+        """
+        ctx = getattr(self, "ctx", None)
+        getter = getattr(ctx, "get_config", None)
+        if callable(getter):
+            try:
+                return getter(key, self.settings.get(key, default))
+            except Exception:
+                pass
+        return self.settings.get(key, default)
+
     def _mode(self) -> str:
-        if not bool(self.settings.get("enabled_gate", True)):
+        if not _as_bool(self._live_setting("enabled_gate", True), True):
             return "off"
-        raw = str(self.settings.get("gate_mode", "enforce") or "enforce").strip().lower()
+        raw = str(self._live_setting("gate_mode", "enforce") or "enforce").strip().lower()
         return raw if raw in _GATE_MODES else "enforce"
 
     def _enabled(self) -> bool:
@@ -1509,6 +1527,7 @@ class _Plugin:
             logger.warning("eu-pii unload failed (%s)", type(exc).__name__)
 
     def attach(self, ctx: Any) -> None:
+        self.ctx = ctx
         ctx.register_hook("pre_tool_call", self.on_pre_tool_call)
         ctx.register_middleware("llm_request", self.on_llm_request)
         ctx.register_middleware("llm_execution", self.on_llm_execution)

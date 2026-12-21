@@ -500,3 +500,19 @@ def test_auxiliary_call_on_huge_history_stays_bounded(boot) -> None:
     assert elapsed_ms < 600.0, f"auxiliary call took {elapsed_ms:.1f}ms on huge history"
 
 
+
+
+def test_mode_switch_in_live_config_applies_without_reload(boot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The desktop mode popover writes the config; the plugin must follow it live."""
+    ctx, plugin = boot({"gate_mode": "observe"})
+    _silence_ner(plugin, monkeypatch)
+    assert plugin._mode() == "observe"
+
+    ctx.config["gate_mode"] = "enforce"
+    assert plugin._mode() == "enforce"
+    _rewritten, seen, result = _llm(ctx, text=f"paste {SECRET}", session_id="live-mode", request_id="live-mode-1")
+    assert seen == []
+    assert "eu_pii.secret_key.detected" in result.choices[0].message.content
+
+    ctx.config["gate_mode"] = "off"
+    assert plugin._mode() == "off"
