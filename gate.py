@@ -85,6 +85,44 @@ class Rule:
     threshold_group: str = "default"
 
 
+_PLACEHOLDER_SECRET_WORDS = (
+    "example",
+    "not-a-real",
+    "notareal",
+    "not_real",
+    "placeholder",
+    "dummy",
+    "fake",
+    "sample",
+    "canary",
+    "changeme",
+)
+
+
+def looks_like_placeholder_secret(raw: str) -> bool:
+    """True for an obviously fake example token (``sk-liv…-key``, a doc ``Bearer …``).
+
+    ``AUTH_SECRET`` is a shape-only regex and cannot tell a test fixture or a doc snippet
+    from a live credential. A token carrying a placeholder marker, a literal ellipsis, a
+    long sequential alphabet run, or a run of one repeated character is still scrubbed to
+    ``[PREFIX_N]`` (it never leaves in the clear) but does not ``block`` the request. A
+    real-looking key keeps the hard block.
+    """
+    if "..." in raw or "…" in raw:
+        return True
+    lowered = raw.lower()
+    if any(word in lowered for word in _PLACEHOLDER_SECRET_WORDS):
+        return True
+    if re.search(r"abcdefgh", lowered) or re.search(r"(.)\1{5,}", raw):
+        return True
+    parts = raw.split(".")
+    if len(parts) == 3 and len(parts[1]) < 4:
+        return True  # JWT-shaped with an empty/short payload ("…NiJ9.x.y")
+    if "." in raw and raw.islower() and raw.replace(".", "").isalpha():
+        return True  # a hand-typed dummy like "abc.def.ghi"
+    return False
+
+
 def _placeholder_prefix(entity_class: str) -> str:
     """Placeholder stem: starts with a letter, then only ``A-Z0-9_``, length 2..32."""
     cleaned = re.sub(r"[^A-Z0-9]+", "_", entity_class.upper()).strip("_")
@@ -1113,8 +1151,17 @@ class PrivacyGate:
         started: float,
         mint_vault: bool = True,
     ) -> Decision:
+        actions: list[Action] = []
+        downgraded: list[bool] = []
+        for span in spans:
+            action = self.policy.action_for(span.entity_class)
+            placeholder = action == Action.BLOCK and looks_like_placeholder_secret(
+                text[span.start : span.end]
+            )
+            actions.append(Action.MASK_AND_FORWARD if placeholder else action)
+            downgraded.append(placeholder)
         if spans:
-            verdict_action = max(self.policy.action_for(span.entity_class) for span in spans)
+            verdict_action = max(actions)
         else:
             verdict_action = Action.ALLOW
         if verdict_action == Action.ALLOW:
@@ -1122,8 +1169,8 @@ class PrivacyGate:
         else:
             winners = [
                 span
-                for span in spans
-                if self.policy.action_for(span.entity_class) == verdict_action
+                for span, action in zip(spans, actions)
+                if action == verdict_action
             ]
             winners.sort(
                 key=lambda span: (
@@ -1154,8 +1201,10 @@ class PrivacyGate:
                 staged[(prefix, raw)] = token
             return token
 
-        for span in sorted(spans, key=lambda item: item.start, reverse=True):
-            action = self.policy.action_for(span.entity_class)
+        order = sorted(range(len(spans)), key=lambda index: spans[index].start, reverse=True)
+        for index in order:
+            span = spans[index]
+            action = actions[index]
             if action < Action.MASK_AND_FORWARD:
                 continue
             raw = text[span.start : span.end]
@@ -1164,7 +1213,9 @@ class PrivacyGate:
             # still scrub to a placeholder so the raw span never leaves in the clear,
             # but the token is not a vault key. mint_vault=False builds the same
             # placeholder shape without creating a session or storing the raw value.
-            recoverable = action == Action.MASK_AND_FORWARD
+            # A placeholder-downgraded secret was a block on shape alone; it is
+            # scrubbed like a block would be, never minted back to the raw value.
+            recoverable = action == Action.MASK_AND_FORWARD and not downgraded[index]
             if not mint_vault:
                 token = dry_token(prefix, raw, stable=recoverable)
             elif recoverable:

@@ -25,7 +25,7 @@ ART9 = (
 )
 CLEAN = "The weather in Lisbon is mild today."
 EGN_QUERY = "мой ЕГН е 8001010008"
-SECRET = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+SECRET = "sk-live-wdXzk5n9XdFxSeEATaNWhWIcFr6Kzz"
 RAW_IBAN = "BG80BNBG96611020345678"
 def _payload_root() -> Path | None:
     """Hermes payload root (env HERMES_PAYLOAD, macOS app bundle, or $HERMES_HOME/hermes-agent)."""
@@ -1176,7 +1176,7 @@ def test_tool_block_on_route_local_verdict_logs_block_receipt(boot, tmp_path: Pa
     assert rows[-1]["verdict"] == "block"
 
 
-_SYSTEM_TOKEN = "sk-live-abcdefghijklmnopqrstuvwx123456"
+_SYSTEM_TOKEN = "sk-live-v1oNMoJfHrYRXbBD2T6kFFjgSFiOjC"
 _SYSTEM_BEARER = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y"
 
 

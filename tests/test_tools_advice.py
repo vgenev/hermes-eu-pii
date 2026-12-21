@@ -13,7 +13,7 @@ from eu_pii import tools_advice
 from eu_pii.receipts import RECEIPT_FIELDS, ReceiptSchemaError, ReceiptWriter, receipt_problems
 from eu_pii.tools_advice import TOOLSET_ADVICE, advise, check_allow, observed_placeholders, profile_tools
 
-_SECRET = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+_SECRET = "sk-live-wdXzk5n9XdFxSeEATaNWhWIcFr6Kzz"
 _MCP_REASON = "third-party MCP server — verify it points at localhost before allowing"
 _PROFILE: list[dict[str, str]] = [
     {"tool": "zeta_web", "toolset": "web", "source": "builtin", "description": "search"},

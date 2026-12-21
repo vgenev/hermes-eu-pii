@@ -195,7 +195,7 @@ def test_secret_seen_in_history_is_masked_with_a_non_vault_token(boot, monkeypat
     assert len(seen3) == 1
 
     # Turn 4: a new secret in new text still blocks.
-    other = "sk-" + "x" * 24
+    other = "sk-live-v1oNMoJfHrYRXbBD2T6kFFjgSFiOjC"
     _rewritten4, seen4, result4 = _llm(ctx, text=f"next {other}", session_id="sec-hist", request_id="sec-hist-4")
     assert seen4 == []
     assert "eu_pii.secret_key.detected" in result4.choices[0].message.content
@@ -516,3 +516,27 @@ def test_mode_switch_in_live_config_applies_without_reload(boot, monkeypatch: py
 
     ctx.config["gate_mode"] = "off"
     assert plugin._mode() == "off"
+
+
+def test_placeholder_secret_is_scrubbed_not_blocked() -> None:
+    """Shape-only AUTH_SECRET hits that are obviously examples must not block."""
+
+    class _NoSpans:
+        timeout_ms = 1500
+
+        def detect(self, text: str, *, deadline: float | None = None) -> list[Any]:
+            return []
+
+    gate = PrivacyGate(detector=_NoSpans())
+    example = "docs use sk-live-EXAMPLE-not-a-real-key here"
+    decision = gate.decide(example, session_id="ph-example")
+    assert decision.verdict == "mask_and_forward"
+    assert decision.rule_id == "eu_pii.secret_key.detected"
+    assert "EXAMPLE" not in (decision.masked_text or "")
+    assert "[SECRET_1]" in (decision.masked_text or "")
+    # Scrub token only: the raw example never round-trips out of the vault.
+    assert gate.vault.rehydrate("ph-example", "[SECRET_1]") == "[SECRET_1]"
+
+    # A real-looking key keeps the hard block.
+    real = "sk-live-q8Vk2nR7wX4mB9tZ3hJ6sL1cP5dF0gA"
+    assert gate.decide("token " + real, session_id="ph-real").verdict == "block"
