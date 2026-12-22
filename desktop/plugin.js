@@ -171,7 +171,7 @@ function readHttp(error) {
 function failText(error) {
   const http = readHttp(error)
   if (http.status === 404) {
-    return 'Gateway backend is off in config.yaml. Enable EU PII in Hermes Market -> Plugins (or run hermes plugins enable eu-pii).'
+    return 'EU PII API route not found on this gateway (404). If the plugin was just enabled or the gateway restarted, reload the window (Cmd+R) or restart Hermes so the gateway mounts the plugin API.'
   }
   const body = http.body || {}
   if (typeof body.error === 'string' && body.error) return body.error
@@ -190,6 +190,21 @@ function denyText(error) {
 function cell(value) {
   if (value === undefined || value === null || typeof value === 'object') return ''
   return String(value)
+}
+
+function formatLatency(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return ''
+  if (n >= 1000) return (n / 1000).toFixed(1) + ' s'
+  return Math.round(n) + ' ms'
+}
+
+function formatTime(value) {
+  if (value === undefined || value === null || value === '') return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  const pad = (n) => String(n).padStart(2, '0')
+  return pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
 }
 
 function classesText(value) {
@@ -362,7 +377,7 @@ function ReceiptsTab() {
           jsx('td', { style: CELL, children: cell(row.tool_name) }),
           jsx('td', { style: CELL, children: classesText(row.entity_classes) }),
           jsx('td', { style: CELL, children: cell(row.placeholders) }),
-          jsx('td', { style: CELL, children: cell(row.latency_ms) })
+          jsx('td', { style: CELL, children: formatLatency(row.latency_ms) })
         ]
       }))
     )
@@ -1049,7 +1064,7 @@ function EuPiiInspectorPane({ ctx }) {
               style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem' },
               children: [
                 jsx(Badge, { variant: 'outline', style: tone(row.verdict), children: cell(row.verdict) }),
-                jsx('span', { style: HINT, children: cell(row.latency_ms) + ' ms' })
+                jsx('span', { style: HINT, children: [formatTime(row.ts), formatLatency(row.latency_ms)].filter(Boolean).join(' · ') })
               ]
             }),
             jsx('div', { style: { fontWeight: 500, overflowWrap: 'anywhere' }, children: cell(row.rule_id) || 'allow' }),

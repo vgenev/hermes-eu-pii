@@ -14,6 +14,7 @@ import hmac
 import json
 import re
 import secrets
+import sys
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -459,11 +460,18 @@ def receipts_data_dir() -> Path:
 
 
 def build_vault() -> Any:
-    """Persisted vault when its db file exists, otherwise a RAM ``SessionVault``.
+    """The live gate vault when this process runs the gate, else the persisted vault or a
+    RAM ``SessionVault``.
 
-    Missing ``gate`` attributes degrade to ``None`` so the UI can answer before the
-    vault worker lands.
+    The dashboard API runs inside the gateway process: the vault the gate mints into is the
+    in-memory one, and a fresh RAM vault here would always read as empty. Missing ``gate``
+    attributes degrade to ``None`` so the UI can answer before the vault worker lands.
     """
+    pkg = sys.modules.get("eu_pii")
+    state = getattr(pkg, "_STATE", None) if pkg is not None else None
+    live = getattr(state, "vault", None) if state is not None else None
+    if live is not None and callable(getattr(live, "list_sessions", None)):
+        return live
     try:
         from . import gate
     except ImportError:
