@@ -264,7 +264,7 @@ def _write_manifest(root: Path, pinned: PinnedModel) -> None:
 
 def _download(url: str, dest: Path) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": "eu-pii/0.1 (fetch-model)"})
-    with urllib.request.urlopen(request) as response, dest.open("wb") as handle:
+    with urllib.request.urlopen(request, timeout=30) as response, dest.open("wb") as handle:
         while True:
             chunk = response.read(_CHUNK)
             if not chunk:
@@ -403,6 +403,14 @@ def _shape_fill_id(tokenizer: Any) -> int:
     return 1
 
 
+def _valid_ner_span(entity_class: str, raw: str) -> bool:
+    """Filter out obvious non-code NER guesses on high-severity numeric classes."""
+    if entity_class == "PAYMENT_CARD_SECURITY":
+        digits = sum(ch.isdecimal() for ch in raw)
+        return 3 <= digits <= 4 and all(ch.isdecimal() or ch in " -" for ch in raw)
+    return True
+
+
 def _decode_spans(text: str, tokens: list[tuple[int, int, Any, Any]], classes: list[str]) -> list[DetectedSpan]:
     """Split on the §3.2 delimiter set, score each word from its content tokens, then merge.
 
@@ -464,6 +472,8 @@ def _decode_spans(text: str, tokens: list[tuple[int, int, Any, Any]], classes: l
         if start >= end:
             continue
         if text[start].isspace() or text[end - 1].isspace():
+            continue
+        if not _valid_ner_span(word.entity_class, text[start:end]):
             continue
         mean = np.mean(np.stack(word.vectors, axis=0), axis=0)
         cls = classes.index(word.entity_class) + 1
@@ -590,7 +600,7 @@ class OnnxNerDetector:
         self,
         model_dir: Path | str,
         *,
-        timeout_ms: int = 1500,
+        timeout_ms: int = 5000,
         max_tokens: int = 512,
         stride: int = 128,
         batch_size: int = 1,
@@ -697,25 +707,32 @@ class OnnxNerDetector:
                 raise RuntimeError(f"unsupported ONNX input {name!r}")
         session.run(None, feed)
 
-    def detect(self, text: str) -> list[DetectedSpan]:
-        """Return every Tier-2 entity span detected in ``text`` (may be empty)."""
+    def detect(self, text: str, *, deadline: float | None = None) -> list[DetectedSpan]:
+        """Return every Tier-2 entity span detected in ``text`` (may be empty).
+
+        ``deadline`` is an absolute ``time.perf_counter`` limit from the caller
+        (the request budget that remains). This call still cannot run longer
+        than ``timeout_ms``. Omit it and the window is ``timeout_ms`` from now,
+        which is what a direct scan and the latency bench use.
+        """
         self.warm()
         if not text:
             return []
         assert self._session is not None and self._tokenizer is not None and self._labels is not None
-        deadline = time.perf_counter() + (self.timeout_ms / 1000.0)
-        _raise_if_late(deadline, self.timeout_ms)
+        window = time.perf_counter() + (self.timeout_ms / 1000.0)
+        limit = window if deadline is None else min(window, deadline)
+        _raise_if_late(limit, self.timeout_ms)
         encoding = self._tokenizer.encode(text)
         windows = [encoding, *list(encoding.overflowing)]
         observations: list[tuple[int, int, Any, Any]] = []
         step = self.batch_size if self.batch_size > 0 else 1
         for batch_start in range(0, len(windows), step):
-            _raise_if_late(deadline, self.timeout_ms)
+            _raise_if_late(limit, self.timeout_ms)
             batch = windows[batch_start : batch_start + step]
             observations.extend(self._windows_batch(text, batch))
-            _raise_if_late(deadline, self.timeout_ms)
+            _raise_if_late(limit, self.timeout_ms)
         spans = _spans_from_observations(text, observations, self._labels)
-        _raise_if_late(deadline, self.timeout_ms)
+        _raise_if_late(limit, self.timeout_ms)
         return spans
 
     def _windows_batch(self, text: str, windows: list[Any]) -> list[tuple[int, int, Any, Any]]:

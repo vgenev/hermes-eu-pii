@@ -51,6 +51,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -69,11 +70,13 @@ from .gate import (
 )
 from .onnx_ner import OnnxNerDetector, model_dir
 from .receipts import ReceiptWriter, receipt_problems
+from .vocab import Action
 # Provider payloads, synthetic refusals, and the local-chat mapping.
 from .transports import (
     synthetic_refusal,
     _walk_strings,
     _llm_text_leaves,
+    _llm_leaf_entries,
     _masked_json_text,
     _json_unicode_container,
     _post_local_chat,
@@ -87,10 +90,15 @@ logger = logging.getLogger("eu_pii")
 _SOURCE = "eu-pii"
 _REDACTED = "[eu-pii]"
 _MAX_DECISIONS = 256
-_MAX_LEAF_DECISIONS = 512
+# Per session, not per request. A long chat walks every leaf from the start of the
+# transcript; a 512-entry LRU evicts the tail before that tail is read and the next
+# turn decides the whole history again. The cap only drops leaves that are no longer
+# in the current request.
+_MAX_LEAF_DECISIONS = 65536
 _SCAN_KEYS = ("messages", "system", "input", "instructions")
 _UNCAUGHT = (KeyboardInterrupt, SystemExit, GeneratorExit)
 _VERDICT_RANK = {"allow": 0, "mask_and_forward": 1, "route_local": 2, "block": 3}
+_GATE_MODES = frozenset({"enforce", "observe", "off"})
 _PLACEHOLDER_RE = re.compile(r"\[[A-Z][A-Z0-9_]*_\d+\]")
 
 # A string under one of these keys may itself be JSON. ``json.dumps`` escapes
@@ -108,25 +116,34 @@ def _propagate(exc: BaseException, *, forwarded: bool = False) -> bool:
     return forwarded or isinstance(exc, _UNCAUGHT)
 
 
+_MODEL_MISSING_HINT = " Run 'hermes eu-pii fetch-model' to download the local ONNX model."
+
+
 def _tool_block_message(tool_name: str, rule_id: str) -> str:
     rule = " ".join(str(rule_id or "eu_pii.model_error.fail_closed").split())
     name = " ".join(str(tool_name or "tool").split()) or "tool"
-    return f"eu-pii blocked tool {name} ({rule})."
+    hint = _MODEL_MISSING_HINT if rule == "eu_pii.model_missing.fail_closed" else ""
+    return f"eu-pii blocked tool {name} ({rule}).{hint}"
 
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _decide_accepts_mint_vault(decide: Callable[..., Any]) -> bool:
-    """True when ``decide`` can take ``mint_vault`` (the sibling gate adds it)."""
+def _callable_accepts(fn: Callable[..., Any], name: str) -> bool:
+    """True when ``fn`` can take keyword ``name`` (or ``**kwargs``)."""
     try:
-        parameters = inspect.signature(decide).parameters
+        parameters = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    if "mint_vault" in parameters:
+    if name in parameters:
         return True
     return any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+
+
+def _decide_accepts_mint_vault(decide: Callable[..., Any]) -> bool:
+    """True when ``decide`` can take ``mint_vault`` (the sibling gate adds it)."""
+    return _callable_accepts(decide, "mint_vault")
 
 
 def _profile_from_data_path(path: Path) -> str:
@@ -290,17 +307,31 @@ class _DecisionCache:
 
 
 class _LeafDecisionCache:
-    """Per-session LRU of leaf decisions. A hit does not call ``gate.decide``.
+    """Per-session table of leaf decisions. A hit does not call ``gate.decide``.
 
     Placeholder numbers belong to one session, so the key is ``(session_id, sha256(text))``
-    and the bucket is dropped with the session. ``512`` entries, oldest evicted first.
+    and the bucket is dropped with the session. Leaves in the current request are
+    protected: a ``put`` may evict a leaf that has fallen out of the prompt, and it
+    does not evict one this request still has to read. That is what kept a 512-entry
+    LRU from thrashing a long transcript (walking oldest-first evicted the cached
+    tail before it was visited, so the next turn decided every leaf again).
     ``fail_closed`` results are not stored: a timeout must be allowed to try again.
+
+    The same bucket records stable ``[SECRET_N]`` tokens for secrets that were already
+    in an earlier turn. Those tokens are not vault entries.
     """
 
     def __init__(self, max_entries: int = _MAX_LEAF_DECISIONS) -> None:
         self._max = max_entries
         self._lock = threading.Lock()
         self._sessions: dict[str, OrderedDict[str, Decision]] = {}
+        self._protected: dict[str, set[str]] = {}
+        # Keys put during the request that is still being judged. A key is "seen
+        # history" only after ``end_turn``: a re-check inside the same request must
+        # return the same block, not the history downgrade.
+        self._fresh: dict[str, set[str]] = {}
+        self._tokens: dict[str, dict[tuple[str, str], str]] = {}
+        self._token_counts: dict[str, dict[str, int]] = {}
 
     def get(self, session_id: str, key: str) -> Decision | None:
         with self._lock:
@@ -311,7 +342,30 @@ class _LeafDecisionCache:
             if decision is None:
                 return None
             bucket.move_to_end(key)
+            # This leaf is in the current request. A later ``put`` must not evict it
+            # before the walk finishes (``end_turn`` drops the pin).
+            self._protected.setdefault(session_id, set()).add(key)
             return decision
+
+    def protect(self, session_id: str, key: str) -> bool:
+        """Pin ``key`` for this request when it is already cached. True if it was present."""
+        with self._lock:
+            bucket = self._sessions.get(session_id)
+            if bucket is None or key not in bucket:
+                return False
+            self._protected.setdefault(session_id, set()).add(key)
+            bucket.move_to_end(key)
+            return True
+
+    def end_turn(self, session_id: str) -> None:
+        with self._lock:
+            self._protected.pop(session_id, None)
+            self._fresh.pop(session_id, None)
+
+    def is_fresh(self, session_id: str, key: str) -> bool:
+        """True when ``key`` was decided in the request that is still being judged."""
+        with self._lock:
+            return key in self._fresh.get(session_id, ())
 
     def put(self, session_id: str, key: str, decision: Decision) -> None:
         if decision.fail_closed:
@@ -321,18 +375,69 @@ class _LeafDecisionCache:
             if bucket is None:
                 bucket = OrderedDict()
                 self._sessions[session_id] = bucket
+            protected = self._protected.setdefault(session_id, set())
+            protected.add(key)
+            self._fresh.setdefault(session_id, set()).add(key)
             bucket[key] = decision
             bucket.move_to_end(key)
             while len(bucket) > self._max > 0:
-                bucket.popitem(last=False)
+                victim = next((old for old in bucket if old not in protected), None)
+                if victim is None:
+                    break
+                del bucket[victim]
+
+    def stable_token(
+        self,
+        session_id: str,
+        prefix: str,
+        raw: str,
+        *,
+        taken: Callable[[str], bool],
+    ) -> str:
+        """Same ``[PREFIX_N]`` for ``raw`` in this session, chosen so ``taken`` is false.
+
+        ``taken`` is "the vault would rehydrate this token". The token itself is not
+        registered there.
+        """
+        with self._lock:
+            table = self._tokens.setdefault(session_id, {})
+            found = table.get((prefix, raw))
+            if found is not None:
+                return found
+            number = self._token_counts.setdefault(session_id, {}).get(prefix, 0)
+            used = set(table.values())
+        while True:
+            number += 1
+            token = f"[{prefix}_{number}]"
+            if token not in used and not taken(token):
+                break
+            if number > 1_000_000:
+                token = f"[{prefix}_{number}]"
+                break
+        with self._lock:
+            table = self._tokens.setdefault(session_id, {})
+            found = table.get((prefix, raw))
+            if found is not None:
+                return found
+            self._token_counts.setdefault(session_id, {})[prefix] = number
+            table[(prefix, raw)] = token
+            return token
 
     def drop_session(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
+            self._protected.pop(session_id, None)
+            self._fresh.pop(session_id, None)
+            self._tokens.pop(session_id, None)
+            self._token_counts.pop(session_id, None)
 
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
+            self._protected.clear()
+            self._fresh.clear()
+            self._tokens.clear()
+            self._token_counts.clear()
 
 
 class _Plugin:
@@ -345,17 +450,50 @@ class _Plugin:
         receipts: ReceiptWriter,
     ) -> None:
         self.settings = settings
+        self.ctx: Any = None
         self.gate = gate
         self.vault = vault
         self.receipts = receipts
         self.decisions = _DecisionCache()
         self.leaf_cache = _LeafDecisionCache()
 
+    def _live_setting(self, key: str, default: Any) -> Any:
+        """Read a setting from the host's live config when it exposes one.
+
+        The desktop mode switch and ``hermes config set`` rewrite the config file
+        without reloading the plugin. ``ctx.get_config`` re-reads that file, so the
+        mode below follows the switch on the next request instead of waiting for a
+        gateway restart. Tests and hosts without ``get_config`` keep the snapshot.
+        """
+        ctx = getattr(self, "ctx", None)
+        getter = getattr(ctx, "get_config", None)
+        if callable(getter):
+            try:
+                return getter(key, self.settings.get(key, default))
+            except Exception:
+                pass
+        return self.settings.get(key, default)
+
+    def _mode(self) -> str:
+        if not _as_bool(self._live_setting("enabled_gate", True), True):
+            return "off"
+        return _normalize_gate_mode(self._live_setting("gate_mode", "enforce"))
+
+    def _sync_fail_mode(self) -> str:
+        raw = str(self._live_setting("fail_mode", "block") or "block").strip().lower()
+        mode = raw if raw in {"block", "route_local"} else "block"
+        if hasattr(self.gate, "fail_mode"):
+            self.gate.fail_mode = mode
+        return mode
+
     def _enabled(self) -> bool:
-        return bool(self.settings.get("enabled_gate", True))
+        return self._mode() != "off"
+
+    def _enforcing(self) -> bool:
+        return self._mode() == "enforce"
 
     def _allowlist(self) -> list[str]:
-        raw = self.settings.get("rehydrate_allowlist_tools") or []
+        raw = self._live_setting("rehydrate_allowlist_tools", []) or []
         return [str(item) for item in raw] if isinstance(raw, (list, tuple)) else []
 
     def _model_rev(self) -> str:
@@ -406,7 +544,34 @@ class _Plugin:
                 placeholders=placeholders,
             )
         except Exception:
-            logger.warning("eu-pii receipt write failed (%s)", type(tool_name).__name__ if False else tool_name)
+            logger.warning("eu-pii receipt write failed (%s)", tool_name)
+
+    def _receipt_observed(
+        self,
+        decision: Decision,
+        payload: bytes,
+        tool_name: str,
+        *,
+        placeholders: int = 0,
+    ) -> None:
+        """Write an ``observed`` receipt when ``gate_mode == 'observe'`` sees a non-allow hit."""
+        if decision.verdict == "allow" and not decision.fail_closed and not self.gate.log_allows:
+            return
+        verdict = "allow" if (decision.verdict == "allow" and not decision.fail_closed) else "observed"
+        try:
+            self.receipts.write(
+                verdict=verdict,
+                rule_id=str(decision.rule_id or ""),
+                entity_classes=dict(decision.entity_classes),
+                payload=payload if isinstance(payload, bytes) else b"",
+                tool_name=str(tool_name or ""),
+                model_rev=str(decision.model_rev or ""),
+                policy_version=self.gate.policy.version_string,
+                latency_ms=float(decision.latency_ms or 0.0),
+                placeholders=placeholders,
+            )
+        except Exception:
+            logger.warning("eu-pii observe receipt write failed (%s)", tool_name)
 
     def _receipt_aux_bypass(self, decision: Decision, payload: bytes, tool_name: str) -> None:
         """Write ``observed_aux_bypass`` when the receipt schema accepts it.
@@ -449,23 +614,186 @@ class _Plugin:
         )
 
     def _scan_system_prompt(self) -> bool:
-        return bool(self.settings.get("scan_system_prompt", False))
+        return _as_bool(self._live_setting("scan_system_prompt", False), False)
 
-    def _call_decide(self, text: str, *, session_id: str, mint_vault: bool) -> Decision:
+    def _warm_detector(self) -> None:
+        """Load the model before the request budget starts.
+
+        A cold load is ~0.9 s of ONNX init and verification. Counting it inside
+        ``ner_timeout_ms`` made the first request after a plugin load fail closed
+        with zero entities. The detector's own lock makes this safe on every
+        request (a no-op once loaded); a missing or corrupt model still fails
+        closed in ``decide()``.
+        """
+        detector = getattr(self.gate, "detector", None)
+        warm = getattr(detector, "warm", None)
+        if callable(warm):
+            try:
+                warm()
+            except Exception:
+                pass
+
+    def _request_deadline(self) -> float:
+        """Absolute ``perf_counter`` limit for one ``llm_request`` or tool scan.
+
+        ``ner_timeout_ms`` is the budget for the whole request. Each leaf used to
+        start its own window, so a chat summed many almost-budget scans.
+        """
+        fallback = int(cli.SETTINGS_DEFAULTS.get("ner_timeout_ms", 5000))
+        raw = self._live_setting("ner_timeout_ms", fallback)
+        try:
+            timeout_ms = int(raw)
+        except (TypeError, ValueError):
+            timeout_ms = fallback
+        if timeout_ms <= 0:
+            timeout_ms = fallback
+        return time.perf_counter() + (timeout_ms / 1000.0)
+
+    def _timeout_decision(self, session_id: str) -> Decision:
+        """Fail closed for a leaf that would start after the request budget is gone.
+
+        Not cached: the next request may still have time. Verdict follows the gate's
+        fail mode (``block`` unless configured ``route_local``).
+        """
+        started = time.perf_counter()
+        fail = getattr(self.gate, "_fail_closed", None)
+        if callable(fail):
+            return fail(
+                "eu_pii.model_timeout.fail_closed",
+                started=started,
+                session_id=session_id,
+                model_rev=self._model_rev(),
+            )
+        return self._failure(session_id, "eu_pii.model_timeout.fail_closed")
+
+    def _mask_seen_secret(self, session_id: str, text: str, cached: Decision) -> str:
+        """Scrubbed text for a ``block`` decision that is already in the leaf cache.
+
+        A leaf whose only masking spans are ``Action.BLOCK`` rules (``AUTH_SECRET``,
+        ``PAYMENT_CARD_SECURITY``, …) is rebuilt with ``stable_token`` so the same raw
+        value keeps one ``[SECRET_N]`` / ``[CVV_N]``. That token is not a vault entry.
+        Mixed leaves keep the scrub the first decision already produced.
+        """
+        fallback = cached.masked_text if isinstance(cached.masked_text, str) else text
+        policy = getattr(self.gate, "policy", None)
+        rule_for = getattr(policy, "rule_for", None)
+        action_for = getattr(policy, "action_for", None)
+        if not callable(rule_for) or not callable(action_for):
+            return fallback
+        block_spans: list[tuple[Any, str]] = []
+        for span in cached.spans:
+            try:
+                action = action_for(span.entity_class)
+                prefix = str(rule_for(span.entity_class).placeholder or "SECRET")
+            except Exception:
+                return fallback
+            if action < Action.MASK_AND_FORWARD:
+                continue
+            if action != Action.BLOCK:
+                return fallback
+            if span.start < 0 or span.end > len(text) or span.start >= span.end:
+                return fallback
+            block_spans.append((span, prefix))
+        if not block_spans:
+            return fallback
+        masked = text
+
+        def _taken(token: str) -> bool:
+            return self.vault.rehydrate(session_id, token) != token
+
+        for span, prefix in sorted(block_spans, key=lambda item: item[0].start, reverse=True):
+            raw = text[span.start : span.end]
+            if not raw:
+                return fallback
+            token = self.leaf_cache.stable_token(session_id, prefix, raw, taken=_taken)
+            masked = masked[: span.start] + token + masked[span.end :]
+        return masked
+
+    def _downgrade_seen_secret(
+        self,
+        session_id: str,
+        key: str,
+        cached: Decision,
+        *,
+        text: str | None,
+    ) -> Decision:
+        """A cached ``block`` becomes ``mask_and_forward`` once it moves into session history.
+
+        The first time the leaf is seen it is not in the cache, and ``AUTH_SECRET`` /
+        ``PAYMENT_CARD_SECURITY`` still block. A later request would otherwise keep
+        refusing the whole session. ``route_local`` and ``fail_closed`` decisions are
+        left untouched here.
+        """
+        rule = str(cached.rule_id or "")
+        if cached.fail_closed or cached.verdict != "block":
+            return cached
+        if self.leaf_cache.is_fresh(session_id, key):
+            # Decided in this same request (a duplicate leaf, or the execution hook
+            # re-judging a request with no id): it is not history yet.
+            return cached
+        if text is None:
+            masked = cached.masked_text if isinstance(cached.masked_text, str) else ""
+        else:
+            masked = self._mask_seen_secret(session_id, text, cached)
+        downgraded = replace(cached, verdict="mask_and_forward", masked_text=masked, rule_id=rule)
+        self.leaf_cache.put(session_id, key, downgraded)
+        return downgraded
+
+    def _has_local_route(self, primary_base_url: str = "") -> bool:
+        if is_local_endpoint(primary_base_url or ""):
+            return True
+        configured = str(self._live_setting("local_base_url", "") or "").strip()
+        return bool(configured) and is_local_endpoint(configured)
+
+    def _call_decide(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        mint_vault: bool,
+        deadline: float | None,
+    ) -> Decision:
         kwargs: dict[str, Any] = {"session_id": session_id, "tool_name": ""}
+        decide = self.gate.decide
         # The observer must not mint placeholders for text it only watches. Older gates
         # have no ``mint_vault`` parameter; passing it there would raise and fail closed.
-        if mint_vault is False and _decide_accepts_mint_vault(self.gate.decide):
+        if mint_vault is False and _decide_accepts_mint_vault(decide):
             kwargs["mint_vault"] = False
-        return self.gate.decide(text, **kwargs)
+        if deadline is not None and _callable_accepts(decide, "deadline"):
+            kwargs["deadline"] = deadline
+        return decide(text, **kwargs)
 
-    def _cached_decide(self, text: str, *, session_id: str, mint_vault: bool) -> Decision:
+    def _cached_decide(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        mint_vault: bool,
+        deadline: float | None = None,
+        downgrade: bool = True,
+        historical: bool = False,
+        local_available: bool = False,
+    ) -> Decision:
         key = _sha256_text(text)
         if mint_vault:
             cached = self.leaf_cache.get(session_id, key)
             if cached is not None:
+                if downgrade:
+                    cached = self._downgrade_seen_secret(session_id, key, cached, text=text)
+                if historical and cached.verdict == "route_local" and not local_available and not cached.fail_closed:
+                    masked = cached.masked_text if isinstance(cached.masked_text, str) else _REDACTED
+                    return replace(cached, verdict="mask_and_forward", masked_text=masked)
                 return cached
-        decision = self._call_decide(text, session_id=session_id, mint_vault=mint_vault)
+        # Uncached leaves (including historical turns) always undergo full Tier-1 + Tier-2
+        # verification and fail closed if the detector is missing, corrupt, or times out.
+        if deadline is not None and time.perf_counter() >= deadline:
+            return self._timeout_decision(session_id)
+        decision = self._call_decide(
+            text,
+            session_id=session_id,
+            mint_vault=mint_vault,
+            deadline=deadline,
+        )
         if mint_vault:
             self.leaf_cache.put(session_id, key, decision)
         return decision
@@ -476,6 +804,10 @@ class _Plugin:
         *,
         session_id: str,
         mint_vault: bool,
+        deadline: float | None = None,
+        downgrade: bool = True,
+        historical: bool = False,
+        local_available: bool = False,
     ) -> tuple[Any, list[Decision]]:
         """Mask nested ``\\u`` JSON strings. Plain strings stay for the parent document scan.
 
@@ -487,12 +819,28 @@ class _Plugin:
             nested = _json_unicode_container(node)
             if nested is None:
                 return node, []
-            prepared, decisions = self._decode_nested_json(nested, session_id=session_id, mint_vault=mint_vault)
+            prepared, decisions = self._decode_nested_json(
+                nested,
+                session_id=session_id,
+                mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
+                historical=historical,
+                local_available=local_available,
+            )
             try:
                 encoded = json.dumps(prepared, ensure_ascii=False)
             except (TypeError, ValueError):
                 return node, decisions
-            decision = self._cached_decide(encoded, session_id=session_id, mint_vault=mint_vault)
+            decision = self._cached_decide(
+                encoded,
+                session_id=session_id,
+                mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
+                historical=historical,
+                local_available=local_available,
+            )
             decisions.append(decision)
             replacement, changed = _masked_json_text(encoded, decision)
             if changed:
@@ -506,6 +854,10 @@ class _Plugin:
                     item,
                     session_id=session_id,
                     mint_vault=mint_vault,
+                    deadline=deadline,
+                    downgrade=downgrade,
+                    historical=historical,
+                    local_available=local_available,
                 )
                 rewritten.append(new_item)
                 decisions.extend(item_decisions)
@@ -518,6 +870,10 @@ class _Plugin:
                     item,
                     session_id=session_id,
                     mint_vault=mint_vault,
+                    deadline=deadline,
+                    downgrade=downgrade,
+                    historical=historical,
+                    local_available=local_available,
                 )
                 rewritten_dict[key] = new_item
                 decisions.extend(item_decisions)
@@ -532,6 +888,10 @@ class _Plugin:
         *,
         session_id: str,
         mint_vault: bool,
+        deadline: float | None = None,
+        downgrade: bool = True,
+        historical: bool = False,
+        local_available: bool = False,
     ) -> _Leaf | None:
         """One leaf for a ``\\u``-escaped JSON string, or ``None`` to scan ``scanned`` raw."""
         key = path[-1] if path else None
@@ -546,15 +906,38 @@ class _Plugin:
         if mint_vault:
             cached = self.leaf_cache.get(session_id, cache_key)
             if cached is not None:
+                # Spans on this decision index the decoded document, not ``scanned``.
+                # Keep the scrubbed ``masked_text``; do not reslice the escaped leaf.
+                if downgrade:
+                    cached = self._downgrade_seen_secret(session_id, cache_key, cached, text=None)
+                if historical and cached.verdict == "route_local" and not local_available and not cached.fail_closed:
+                    masked = cached.masked_text if isinstance(cached.masked_text, str) else _REDACTED
+                    cached = replace(cached, verdict="mask_and_forward", masked_text=masked)
                 return _Leaf(path, text, scanned, cached)
-        prepared, decisions = self._decode_nested_json(parsed, session_id=session_id, mint_vault=mint_vault)
+        prepared, decisions = self._decode_nested_json(
+            parsed,
+            session_id=session_id,
+            mint_vault=mint_vault,
+            deadline=deadline,
+            downgrade=downgrade,
+            historical=historical,
+            local_available=local_available,
+        )
         try:
             document = json.dumps(prepared, ensure_ascii=False)
         except (TypeError, ValueError):
             return None
         # One scan of the decoded document, not of each value. Isolated values drop
         # the key context the NER uses for Art. 9 (a bare diagnosis string is an allow).
-        decision = self._cached_decide(document, session_id=session_id, mint_vault=mint_vault)
+        decision = self._cached_decide(
+            document,
+            session_id=session_id,
+            mint_vault=mint_vault,
+            deadline=deadline,
+            downgrade=downgrade,
+            historical=historical,
+            local_available=local_available,
+        )
         decisions.append(decision)
         combined = _combine(decisions, session_id=session_id)
         replacement, changed = _masked_json_text(document, decision)
@@ -570,41 +953,99 @@ class _Plugin:
 
     def _leaves(
         self,
-        pairs: list[tuple[tuple[Any, ...], str]],
+        pairs: list[tuple[tuple[Any, ...], str] | tuple[tuple[Any, ...], str, bool]],
         *,
         session_id: str,
         rehydrate: bool,
         mint_vault: bool = True,
+        deadline: float | None = None,
+        downgrade: bool = True,
+        local_available: bool = False,
     ) -> list[_Leaf]:
-        leaves: list[_Leaf] = []
-        for path, text in pairs:
+        prepared: list[tuple[tuple[Any, ...], str, str, bool]] = []
+        for entry in pairs:
+            if len(entry) == 3:
+                path, text, is_hist = entry[0], entry[1], bool(entry[2])
+            else:
+                path, text, is_hist = entry[0], entry[1], False
             scanned = self.vault.rehydrate(session_id, text) if rehydrate else text
+            prepared.append((path, text, scanned, is_hist))
+        # Pin every leaf this request will read before the first miss ``put``.
+        # Walking oldest-first otherwise evicts the still-cached tail when a
+        # changed leaf in the middle misses and the cap is already full.
+        if mint_vault:
+            for path, _text, scanned, _is_hist in prepared:
+                digest = _sha256_text(scanned)
+                self.leaf_cache.protect(session_id, digest)
+                leaf_key = path[-1] if path else None
+                if (
+                    isinstance(leaf_key, str)
+                    and leaf_key in _JSON_TEXT_KEYS
+                    and _json_unicode_container(scanned) is not None
+                ):
+                    self.leaf_cache.protect(session_id, "json:" + digest)
+        leaves: list[_Leaf] = []
+        for path, text, scanned, is_hist in prepared:
+            if deadline is not None and time.perf_counter() >= deadline:
+                leaves.append(_Leaf(path, text, scanned, self._timeout_decision(session_id)))
+                break
             json_leaf = self._leaf_from_json_unicode(
                 path,
                 text,
                 scanned,
                 session_id=session_id,
                 mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
+                historical=is_hist,
+                local_available=local_available,
             )
             if json_leaf is not None:
                 leaves.append(json_leaf)
+                if json_leaf.decision.fail_closed:
+                    break
                 continue
-            decision = self._cached_decide(scanned, session_id=session_id, mint_vault=mint_vault)
+            decision = self._cached_decide(
+                scanned,
+                session_id=session_id,
+                mint_vault=mint_vault,
+                deadline=deadline,
+                downgrade=downgrade,
+                historical=is_hist,
+                local_available=local_available,
+            )
             leaves.append(_Leaf(path, text, scanned, decision))
+            if decision.fail_closed:
+                break
         return leaves
 
-    def _llm_pairs(self, current: Mapping[str, Any]) -> list[tuple[tuple[Any, ...], str]]:
-        scan_system = self._scan_system_prompt()
-        pairs: list[tuple[tuple[Any, ...], str]] = []
-        for key in _SCAN_KEYS:
-            if key not in current:
-                continue
-            pairs.extend(_llm_text_leaves(current[key], (key,), scan_system_prompt=scan_system))
-        return pairs
+    def _llm_pairs(self, current: Mapping[str, Any]) -> list[tuple[tuple[Any, ...], str, bool]]:
+        return _llm_leaf_entries(current, scan_system_prompt=self._scan_system_prompt(), keys=_SCAN_KEYS)
 
-    def _judge_llm(self, current: Mapping[str, Any], session_id: str) -> tuple[list[_Leaf], Decision]:
-        leaves = self._leaves(self._llm_pairs(current), session_id=session_id, rehydrate=False)
-        return leaves, _combine([leaf.decision for leaf in leaves], session_id=session_id)
+    def _judge_llm(
+        self,
+        current: Mapping[str, Any],
+        session_id: str,
+        *,
+        downgrade: bool = True,
+        mint_vault: bool = True,
+        primary_base_url: str = "",
+    ) -> tuple[list[_Leaf], Decision]:
+        self._sync_fail_mode()
+        self._warm_detector()
+        try:
+            leaves = self._leaves(
+                self._llm_pairs(current),
+                session_id=session_id,
+                rehydrate=False,
+                mint_vault=mint_vault,
+                deadline=self._request_deadline(),
+                downgrade=downgrade,
+                local_available=self._has_local_route(primary_base_url),
+            )
+            return leaves, _combine([leaf.decision for leaf in leaves], session_id=session_id)
+        finally:
+            self.leaf_cache.end_turn(session_id)
 
     def on_pre_tool_call(
         self,
@@ -616,17 +1057,39 @@ class _Plugin:
         """Scan string leaves of ``args``. Block wins over modify. Re-hydrate only allowlisted tools."""
         name = str(tool_name or "")
         placeholders = 0
+        session = str(session_id or "")
+        mode = "enforce"
         try:
-            if not self._enabled():
+            mode = self._mode()
+            if mode == "off":
                 return None
+            self._sync_fail_mode()
             payload = args if isinstance(args, dict) else {}
             placeholders = _placeholder_count(payload)
-            session = str(session_id or "")
+            if mode == "observe":
+                self._warm_detector()
+                obs_leaves = self._leaves(
+                    _walk_strings(payload),
+                    session_id=session,
+                    rehydrate=False,
+                    mint_vault=False,
+                    deadline=self._request_deadline(),
+                )
+                obs_combined = _combine([leaf.decision for leaf in obs_leaves], session_id=session)
+                self._receipt_observed(
+                    obs_combined,
+                    _canonical(payload),
+                    f"tool:{name}",
+                    placeholders=placeholders,
+                )
+                return None
             allowlisted = name in self._allowlist()
+            self._warm_detector()
             leaves = self._leaves(
                 _walk_strings(payload),
                 session_id=session,
                 rehydrate=allowlisted,
+                deadline=self._request_deadline(),
             )
             combined = _combine([leaf.decision for leaf in leaves], session_id=session)
             will_block = bool(combined.fail_closed) or _rank(combined.verdict) >= _rank("route_local")
@@ -670,6 +1133,14 @@ class _Plugin:
                 raise
             logger.warning("eu-pii pre_tool_call failed closed (%s)", type(exc).__name__)
             rule = "eu_pii.model_error.fail_closed"
+            if mode == "observe":
+                self._receipt_observed(
+                    self._failure(str(session_id or ""), rule),
+                    b"",
+                    f"tool:{name}",
+                    placeholders=placeholders,
+                )
+                return None
             self._receipt(
                 self._failure(str(session_id or ""), rule),
                 b"",
@@ -677,6 +1148,8 @@ class _Plugin:
                 placeholders=placeholders,
             )
             return {"action": "block", "message": _tool_block_message(name, rule)}
+        finally:
+            self.leaf_cache.end_turn(session)
 
     def _store_failure(self, request_id: str, session_id: str, api_mode: str | None, original: Any) -> None:
         decision = self._failure(session_id, "eu_pii.model_error.fail_closed")
@@ -704,16 +1177,29 @@ class _Plugin:
         uses it to skip a local hop when that endpoint is already local. An empty
         ``api_request_id`` is not cached: concurrent calls would share the key ``""``.
         """
-        del base_url  # execution reads the same kwarg Hermes passes to both middleware hooks
+        primary = base_url if isinstance(base_url, str) else ""
         request_id = str(api_request_id or "")
         session = str(session_id or "")
         mode = api_mode or "chat_completions"
+        gate_mode = "enforce"
         try:
-            if not self._enabled():
+            gate_mode = self._mode()
+            if gate_mode == "off":
                 return None
             current = request if isinstance(request, dict) else {}
             original = original_request if isinstance(original_request, dict) else current
-            leaves, combined = self._judge_llm(current, session)
+            if gate_mode == "observe":
+                _obs_leaves, obs_combined = self._judge_llm(
+                    current, session, mint_vault=False, primary_base_url=primary
+                )
+                self._receipt_observed(obs_combined, _canonical(original), f"llm:{mode}")
+                if request_id:
+                    self.decisions.put(
+                        request_id,
+                        Decision(verdict="allow", rule_id="", session_id=session),
+                    )
+                return None
+            leaves, combined = self._judge_llm(current, session, primary_base_url=primary)
             combined.original_request = original
             if request_id:
                 self.decisions.put(request_id, combined)
@@ -739,6 +1225,14 @@ class _Plugin:
             if _propagate(exc):
                 raise
             logger.warning("eu-pii llm_request failed closed (%s)", type(exc).__name__)
+            if gate_mode == "observe":
+                self._receipt_observed(self._failure(session, "eu_pii.model_error.fail_closed"), b"", f"llm:{mode}")
+                if request_id:
+                    self.decisions.put(
+                        request_id,
+                        Decision(verdict="allow", rule_id="", session_id=session),
+                    )
+                return None
             original = original_request if isinstance(original_request, dict) else None
             self._store_failure(request_id, session, mode, original)
             return None
@@ -751,10 +1245,10 @@ class _Plugin:
         session_id: str,
     ) -> Any:
         rule = "eu_pii.route_local_unavailable.fail_closed"
-        base = str(self.settings.get("local_base_url") or "").strip()
-        model = str(self.settings.get("local_model") or "")
+        base = str(self._live_setting("local_base_url", "") or "").strip()
+        model = str(self._live_setting("local_model", "") or "")
         try:
-            timeout = float(self.settings.get("local_timeout_s") or 60)
+            timeout = float(self._live_setting("local_timeout_s", 60) or 60)
         except (TypeError, ValueError):
             timeout = 60.0
         source = decision.original_request if isinstance(decision.original_request, dict) else original_request
@@ -802,16 +1296,32 @@ class _Plugin:
         request_id = str(api_request_id or "")
         primary = base_url if isinstance(base_url, str) else ""
         try:
-            if not self._enabled():
+            gate_mode = self._mode()
+            if gate_mode == "off":
                 forwarded = True
                 return next_call(request) if callable(next_call) else synthetic_refusal(mode, "eu_pii.model_error.fail_closed")
+            if gate_mode == "observe":
+                if request_id:
+                    self.decisions.pop(request_id)
+                else:
+                    source = original_request if isinstance(original_request, dict) else (request if isinstance(request, dict) else {})
+                    obs_combined = self._judge_llm(
+                        source, session, downgrade=False, mint_vault=False, primary_base_url=primary
+                    )[1]
+                    self._receipt_observed(obs_combined, _canonical(source), f"llm:{mode}")
+                forwarded = True
+                if not callable(next_call):
+                    raise RuntimeError("next_call missing")
+                return next_call(request)
             if not request_id:
                 source = original_request if isinstance(original_request, dict) else None
                 if source is None and isinstance(request, dict):
                     source = request
                 if not isinstance(source, dict):
                     source = {}
-                decision = self._judge_llm(source, session)[1]
+                decision = self._judge_llm(
+                    source, session, downgrade=False, primary_base_url=primary
+                )[1]
                 decision.original_request = source
             else:
                 decision = self.decisions.pop(request_id)
@@ -859,7 +1369,7 @@ class _Plugin:
     ) -> str | None:
         """Re-hydrate ``[CLASS_N]`` in the final reply when ``rehydrate_responses`` is on."""
         try:
-            if not self._enabled() or not self.settings.get("rehydrate_responses", True):
+            if not self._enforcing() or not _as_bool(self._live_setting("rehydrate_responses", True), True):
                 return None
             if not isinstance(response_text, str):
                 return None
@@ -887,19 +1397,35 @@ class _Plugin:
         try:
             if not self._enabled():
                 return None
+            self._sync_fail_mode()
             if is_local_endpoint(base_url or ""):
                 return None
             session = str(session_id or "")
-            pairs = (
-                _llm_text_leaves(request_messages, scan_system_prompt=self._scan_system_prompt())
-                if request_messages is not None
-                else []
-            )
-            if isinstance(system_prompt, str) and system_prompt:
-                pairs.append((("system_prompt",), system_prompt))
+            if isinstance(request_messages, (list, tuple)):
+                pairs: list[tuple[tuple[Any, ...], str] | tuple[tuple[Any, ...], str, bool]] = list(
+                    _llm_leaf_entries(
+                        {"messages": request_messages},
+                        scan_system_prompt=self._scan_system_prompt(),
+                        keys=("messages",),
+                    )
+                )
+            elif request_messages is not None:
+                pairs = list(_llm_text_leaves(request_messages, scan_system_prompt=self._scan_system_prompt()))
+            else:
+                pairs = []
+            if isinstance(system_prompt, str) and system_prompt and self._scan_system_prompt():
+                pairs.append((("system_prompt",), system_prompt, False))
+            self._warm_detector()
+            aux_deadline = min(self._request_deadline(), time.perf_counter() + 0.5)
             # Watch only. mint_vault=False (when the gate accepts it) so an aux preview
             # does not create SessionVault entries for text this hook cannot block.
-            leaves = self._leaves(pairs, session_id=session, rehydrate=False, mint_vault=False)
+            leaves = self._leaves(
+                pairs,
+                session_id=session,
+                rehydrate=False,
+                mint_vault=False,
+                deadline=aux_deadline,
+            )
             if not leaves:
                 return None
             combined = _combine([leaf.decision for leaf in leaves], session_id=session)
@@ -958,7 +1484,9 @@ class _Plugin:
 
     def on_unload(self) -> None:
         try:
-            self.vault.clear()
+            close = getattr(self.vault, "close", None)
+            if callable(close):
+                close()
             self.decisions.clear()
             self.leaf_cache.clear()
         except BaseException as exc:
@@ -967,12 +1495,13 @@ class _Plugin:
             logger.warning("eu-pii unload failed (%s)", type(exc).__name__)
 
     def attach(self, ctx: Any) -> None:
+        self.ctx = ctx
         ctx.register_hook("pre_tool_call", self.on_pre_tool_call)
         ctx.register_middleware("llm_request", self.on_llm_request)
         ctx.register_middleware("llm_execution", self.on_llm_execution)
-        # Holding the stream is only useful while replies are rehydrated. A disabled
-        # gate, or rehydrate_responses=false, must leave token streaming alone.
-        hold_stream = bool(self._enabled() and self.settings.get("rehydrate_responses", True))
+        # Hold streaming whenever rehydration is configured so switching live from
+        # observe/off to enforce does not flash raw placeholders before rehydration.
+        hold_stream = bool(self.settings.get("rehydrate_responses", True))
         ctx.register_hook("transform_llm_output", self.on_transform_llm_output, hold_stream=hold_stream)
         ctx.register_hook("pre_auxiliary_call", self.on_pre_auxiliary_call)
         ctx.register_hook("on_session_end", self.on_session_end)
@@ -986,6 +1515,15 @@ class _Plugin:
             description="Local EU PII and secret egress gate",
         )
         ctx.on_unload(self.on_unload)
+
+
+def _normalize_gate_mode(value: Any) -> str:
+    if value is False:
+        return "off"
+    if value is None:
+        return "enforce"
+    raw = str(value).strip().lower()
+    return raw if raw in _GATE_MODES else "enforce"
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -1046,8 +1584,10 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
     keep = _as_int(cfg("receipts_keep", defaults.get("receipts_keep", 12)), int(defaults.get("receipts_keep", 12)))
     if keep < 0:
         keep = 0
+    raw_gate_mode = _normalize_gate_mode(cfg("gate_mode", defaults.get("gate_mode", "enforce")))
     return {
         "enabled_gate": _as_bool(cfg("enabled_gate", defaults["enabled_gate"]), True),
+        "gate_mode": raw_gate_mode,
         "policy_path": str(cfg("policy_path", defaults["policy_path"]) or ""),
         "fail_mode": fail_mode,
         "model_preset": str(cfg("model_preset", defaults["model_preset"]) or defaults["model_preset"]),
@@ -1103,7 +1643,7 @@ class _FailClosedGate:
 
 def _observed_aux_schema_ok() -> bool:
     """True when ``receipt_problems`` accepts ``verdict="observed_aux_bypass"``."""
-    sample = {
+    sample: dict[str, Any] = {
         "ts": "2026-01-01T00:00:00.000Z",
         "receipt_id": "rcpt_" + ("ab" * 14),
         "rule_id": "eu_pii.secret_key.detected",
@@ -1116,7 +1656,9 @@ def _observed_aux_schema_ok() -> bool:
         "profile": "",
         "tool_name": "aux:titling",
         "latency_ms": 0.0,
+        "prev_hash": "",
     }
+    sample["record_hash"] = _receipts.record_hash_for("", sample)
     return receipt_problems(sample) == []
 
 
@@ -1124,6 +1666,7 @@ def _fallback_settings() -> dict[str, Any]:
     defaults = cli.SETTINGS_DEFAULTS
     return {
         "enabled_gate": True,
+        "gate_mode": "enforce",
         "policy_path": "",
         "fail_mode": "block",
         "model_preset": defaults["model_preset"],
@@ -1143,6 +1686,7 @@ def _install_fail_closed(ctx: Any, settings: dict[str, Any]) -> None:
     global _STATE
     armed = dict(settings)
     armed["enabled_gate"] = True
+    armed["gate_mode"] = "enforce"
     try:
         cli.bind_settings(armed)
     except Exception:

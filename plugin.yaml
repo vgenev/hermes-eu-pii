@@ -28,6 +28,10 @@ config_schema:
     type: boolean
     default: true
     description: "Master switch when plugin is enabled in profile."
+  gate_mode:
+    type: string
+    default: "enforce"
+    description: "Operating mode when enabled_gate is true: 'enforce' (mask/route/block), 'observe' (log receipts only, never modify or block), or 'off'."
   scan_system_prompt:
     type: boolean
     default: false
@@ -46,8 +50,8 @@ config_schema:
     description: "Pinned HF ONNX model preset ('bardsai-v1' or 'bardsai-v3')."
   ner_timeout_ms:
     type: integer
-    default: 1500
-    description: "Hard wall-clock budget per ONNX scan before failing closed."
+    default: 5000
+    description: "Wall-clock budget for one request's scan (the whole llm_request / pre_tool_call), including the first cold pass over a transcript; past it the gate fails closed."
   local_base_url:
     type: string
     default: ""

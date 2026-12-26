@@ -57,9 +57,13 @@ _BEDROCK_STOP = {
 }
 
 
+_MODEL_MISSING_HINT = " Run 'hermes eu-pii fetch-model' to download the local ONNX model."
+
+
 def _refusal_text(rule_id: str) -> str:
     rule = " ".join(str(rule_id or "eu_pii.model_error.fail_closed").split())
-    return f"eu-pii blocked this request ({rule})."
+    hint = _MODEL_MISSING_HINT if rule == "eu_pii.model_missing.fail_closed" else ""
+    return f"eu-pii blocked this request ({rule}).{hint}"
 
 
 @dataclass
@@ -339,6 +343,64 @@ def _llm_text_leaves(
     except (TypeError, ValueError, AttributeError):
         return []
     return []
+
+
+def _is_prior_turn_marker(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    try:
+        role = item.get("role")
+        kind = item.get("type")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return role in {"assistant", "tool"} or kind in {"function_call", "function_call_output"}
+
+
+def _llm_leaf_entries(
+    current: Mapping[str, Any],
+    *,
+    scan_system_prompt: bool = False,
+    keys: tuple[str, ...] = ("messages", "system", "input", "instructions"),
+) -> list[tuple[tuple[Any, ...], str, bool]]:
+    """Return ``(path, text, is_historical)`` for outbound LLM payload leaves.
+
+    Leaves from turns strictly prior to the latest ``user`` turn (when at least one
+    assistant/tool turn precedes it) are tagged ``is_historical=True``. User-role
+    text prefixes are never trusted to classify messages as historical.
+    Current-turn user messages, assistant tool-call args, and tool results stay
+    ``is_historical=False``.
+    """
+    entries: list[tuple[tuple[Any, ...], str, bool]] = []
+    for key in keys:
+        if key not in current:
+            continue
+        value = current[key]
+        if key in _MESSAGE_LIST_KEYS and isinstance(value, (list, tuple)):
+            items = list(value)
+            last_user_idx: int | None = None
+            for idx, item in enumerate(items):
+                if isinstance(item, Mapping) and item.get("role") == "user":
+                    last_user_idx = idx
+            if last_user_idx is not None:
+                has_prior = any(_is_prior_turn_marker(items[j]) for j in range(last_user_idx))
+                active_start = last_user_idx if has_prior else 0
+            else:
+                active_start = 0
+            for idx, item in enumerate(items):
+                child = (key, idx)
+                if not scan_system_prompt and _skip_system_prompt(item, child):
+                    continue
+                is_hist = idx < active_start
+                for leaf_path, leaf_text in _llm_text_leaves(
+                    item, child, scan_system_prompt=scan_system_prompt
+                ):
+                    entries.append((leaf_path, leaf_text, is_hist))
+            continue
+        for leaf_path, leaf_text in _llm_text_leaves(
+            value, (key,), scan_system_prompt=scan_system_prompt
+        ):
+            entries.append((leaf_path, leaf_text, False))
+    return entries
 
 
 def _masked_json_text(document: str, decision: Decision) -> tuple[str, bool]:

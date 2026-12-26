@@ -68,7 +68,7 @@ hermes eu-pii tools allow write_file
 hermes eu-pii test --text 'export OPENAI_API_KEY=sk-live-EXAMPLE-not-a-real-key'
 ```
 
-An `sk-` key is `AUTH_SECRET` / `block` (`eu_pii.secret_key.detected`). On a tool call the model sees `eu-pii blocked tool <name> (eu_pii.secret_key.detected).` That string has no key in it. The receipt records the verdict and the class count, and it does not record the secret. A secret is not masked and forwarded.
+An `sk-` key is `AUTH_SECRET` / `block` (`eu_pii.secret_key.detected`). On a tool call the model sees `eu-pii blocked tool <name> (eu_pii.secret_key.detected).` That string has no key in it. The receipt records the verdict and the class count, and it does not record the secret. A secret in new text is not masked and forwarded — it blocks, unless the token is an obvious placeholder (`EXAMPLE`, `not-a-real`, `canary`, `placeholder`, `dummy`/`fake`/`sample`, a literal `...`, a sequential alphabet run like `abcdefgh…`, or a run of six identical characters): shape alone cannot tell a doc snippet from a live key, so that one is scrubbed to `[SECRET_N]` and forwarded (never in the clear, never rehydrated) instead of blocking the turn. A secret that is already in the conversation history (seen in an earlier turn of the same session) is masked to a stable `[SECRET_N]` and forwarded instead, so one old example key in a transcript cannot brick the session; that token is not a vault entry and never rehydrates into a reply.
 
 ### Receipts
 
@@ -119,7 +119,14 @@ The strictest hit wins:
 
 ## Install
 
-Copy or symlink this directory to `<HERMES_HOME>/plugins/eu-pii`, then:
+Install from the official Hermes plugin catalog (once published):
+
+```bash
+hermes plugins install eu-pii
+hermes eu-pii fetch-model
+```
+
+Or copy or symlink this directory to `<HERMES_HOME>/plugins/eu-pii`, then:
 
 ```bash
 hermes plugins enable eu-pii
@@ -133,10 +140,12 @@ Settings live at `plugins.entries.eu-pii.settings` in `config.yaml`. The manifes
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled_gate` | `true` | Master switch once the plugin is enabled. |
+| `gate_mode` | `enforce` | Operating mode when `enabled_gate` is true: `enforce` (mask/route/block), `observe` (log receipts only, never modify or block), or `off`. |
+| `scan_system_prompt` | `false` | Also scan `system`/`developer` messages and top-level `system`/`instructions`. Off by default so a static prompt is not re-scanned on every turn. |
 | `policy_path` | empty | Custom policy YAML. Empty uses the bundled `policy.example.yaml`. |
 | `fail_mode` | `block` | Fallback when the model is missing, corrupt, slow, or errors: `block` or `route_local`. |
 | `model_preset` | `bardsai-v1` | `bardsai-v1` or `bardsai-v3`. |
-| `ner_timeout_ms` | `1500` | Wall-clock budget for one ONNX scan. |
+| `ner_timeout_ms` | `5000` | Wall-clock budget for one request's ONNX scan (`llm_request` / `pre_tool_call`). |
 | `local_base_url` | empty | OpenAI-compatible `/v1` base URL used for `route_local`. |
 | `local_model` | empty | Model id sent with that request. |
 | `local_timeout_s` | `60` | HTTP timeout for `route_local`. |
@@ -172,7 +181,7 @@ Point Hermes `auxiliary` and `compression` routes at the same local endpoint if 
 
 ## Local UI
 
-In Hermes Desktop the plugin also ships a native page: `desktop/plugin.js` registers the `/eu-pii` page in the sidebar ("EU PII", codicon `shield`) and is backed by `dashboard/plugin_api.py` (`/api/plugins/eu-pii/*`) calling `panel.py`. It has the same Receipts / Vault / Tools tabs with SDK components; settings stay in the app's own plugin settings page (rendered from `config_schema`).
+In Hermes Desktop the plugin also ships a native page: `desktop/plugin.js` registers the `/eu-pii` page in the sidebar ("EU PII", codicon `shield`) and is backed by `dashboard/plugin_api.py` (`/api/plugins/eu-pii/*`) calling `panel.py`. The `/eu-pii` page now has its own **Settings** tab (Receipts / Vault / Tools / Settings). Settings still save through the same `config set` path (`hermes config set plugins.entries.eu-pii.settings.<key> <value>`).
 
 For every other surface (CLI-only, WebUI, headless) `hermes eu-pii ui` is a stdlib `http.server` bound to `127.0.0.1` for the life of that process. It does not listen on other interfaces. `--port N` pins the port; omit it and the command prints the port it bound. The URL includes a token minted for that run. Requests without the token are rejected.
 
@@ -279,7 +288,7 @@ env -u PYTHONPATH python tests/bench_latency.py
 bash scripts/gates.sh
 ```
 
-Unset `PYTHONPATH` when a Hermes process has exported another interpreter's site-packages. This checkout was run with `~/hermes-eu-pii/.venv/bin/python`. Set `EU_PII_PYTHON` if `scripts/gates.sh` should use a different interpreter. Set `SKIP_HERMES=1` to skip the `hermes plugins` steps when the CLI is absent; the script also skips them when `hermes` is not on `PATH`.
+Unset `PYTHONPATH` when a Hermes process has exported another interpreter's site-packages. Run with this checkout's `.venv/bin/python` (or set `EU_PII_PYTHON` if `scripts/gates.sh` should use a different interpreter). Set `SKIP_HERMES=1` to skip the `hermes plugins` steps when the CLI is absent; the script also skips them when `hermes` is not on `PATH`.
 
 `EU_PII_MODEL_DIR` overrides the model directory (default `<HERMES_HOME>/plugin-data/eu-pii/models/ce15d8ff8bf2` for `bardsai-v1`).
 

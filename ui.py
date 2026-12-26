@@ -14,7 +14,9 @@ import hmac
 import json
 import re
 import secrets
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -441,9 +443,11 @@ def _new_token(token: str | None) -> str:
 
 
 def mask_secret(value: object) -> str:
-    """First two characters, then ``***``, then ``(len N)``. Non-strings are not stringified."""
+    """Mask a secret string; values of length <= 3 hide all characters."""
     if not isinstance(value, str):
         return "***(unavailable)"
+    if len(value) <= 3:
+        return f"***(len {len(value)})"
     return f"{value[:2]}***(len {len(value)})"
 
 
@@ -458,12 +462,56 @@ def receipts_data_dir() -> Path:
     return Path(_default_data_dir())
 
 
-def build_vault() -> Any:
-    """Persisted vault when its db file exists, otherwise a RAM ``SessionVault``.
+def _live_vault() -> Any:
+    pkg = sys.modules.get("eu_pii")
+    state = getattr(pkg, "_STATE", None) if pkg is not None else None
+    if state is None:
+        init_path = (Path(__file__).resolve().parent / "__init__.py").resolve()
+        for mod in list(sys.modules.values()):
+            mod_file = getattr(mod, "__file__", None)
+            if not mod_file:
+                continue
+            try:
+                if Path(mod_file).resolve() == init_path:
+                    state = getattr(mod, "_STATE", None)
+                    if state is not None:
+                        break
+            except OSError:
+                continue
+    live = getattr(state, "vault", None) if state is not None else None
+    if live is not None and callable(getattr(live, "list_sessions", None)):
+        return live
+    return None
 
-    Missing ``gate`` attributes degrade to ``None`` so the UI can answer before the
-    vault worker lands.
+
+@contextmanager
+def _vault_session() -> Iterator[Any]:
+    """Yield ``build_vault()`` and close it on exit only if it is not the live gate vault."""
+    live = _live_vault()
+    vault = build_vault()
+    try:
+        yield vault
+    finally:
+        if vault is not None and vault is not live:
+            close = getattr(vault, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+
+def build_vault() -> Any:
+    """The live gate vault when this process runs the gate, else the persisted vault or a
+    RAM ``SessionVault``.
+
+    The dashboard API runs inside the gateway process: the vault the gate mints into is the
+    in-memory one, and a fresh RAM vault here would always read as empty. Missing ``gate``
+    attributes degrade to ``None`` so the UI can answer before the vault worker lands.
     """
+    live = _live_vault()
+    if live is not None:
+        return live
     try:
         from . import gate
     except ImportError:
@@ -561,43 +609,43 @@ def _public_session(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _vault_overview() -> dict[str, Any]:
-    vault = build_vault()
-    persisted = bool(getattr(vault, "persisted", False)) if vault is not None else False
-    method = getattr(vault, "list_sessions", None) if vault is not None else None
-    if not callable(method):
-        return {"persisted": persisted, "sessions": []}
-    try:
-        rows = method()
-    except Exception as exc:
-        raise _RequestError(500, {"error": "vault unavailable"}) from exc
-    sessions: list[dict[str, Any]] = []
-    if isinstance(rows, list):
-        for row in rows:
-            if isinstance(row, Mapping):
-                sessions.append(_public_session(row))
-    return {"persisted": persisted, "sessions": sessions}
+    with _vault_session() as vault:
+        persisted = bool(getattr(vault, "persisted", False)) if vault is not None else False
+        method = getattr(vault, "list_sessions", None) if vault is not None else None
+        if not callable(method):
+            return {"persisted": persisted, "sessions": []}
+        try:
+            rows = method()
+        except Exception as exc:
+            raise _RequestError(500, {"error": "vault unavailable"}) from exc
+        sessions: list[dict[str, Any]] = []
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, Mapping):
+                    sessions.append(_public_session(row))
+        return {"persisted": persisted, "sessions": sessions}
 
 
 def _vault_entries(session_id: str, *, reveal: bool) -> dict[str, Any]:
-    vault = build_vault()
-    method = getattr(vault, "entries", None) if vault is not None else None
-    if not callable(method):
-        return {"entries": []}
-    try:
-        rows = method(session_id)
-    except Exception as exc:
-        raise _RequestError(500, {"error": "vault unavailable"}) from exc
-    entries: list[list[str]] = []
-    if not isinstance(rows, list):
-        return {"entries": []}
-    for row in rows:
-        if not isinstance(row, (tuple, list)) or len(row) < 2:
-            continue
-        token = row[0] if isinstance(row[0], str) else ""
-        raw = row[1]
-        shown = raw if reveal and isinstance(raw, str) else mask_secret(raw)
-        entries.append([token, shown])
-    return {"entries": entries}
+    with _vault_session() as vault:
+        method = getattr(vault, "entries", None) if vault is not None else None
+        if not callable(method):
+            return {"entries": []}
+        try:
+            rows = method(session_id)
+        except Exception as exc:
+            raise _RequestError(500, {"error": "vault unavailable"}) from exc
+        entries: list[list[str]] = []
+        if not isinstance(rows, list):
+            return {"entries": []}
+        for row in rows:
+            if not isinstance(row, (tuple, list)) or len(row) < 2:
+                continue
+            token = row[0] if isinstance(row[0], str) else ""
+            raw = row[1]
+            shown = raw if reveal and isinstance(raw, str) else mask_secret(raw)
+            entries.append([token, shown])
+        return {"entries": entries}
 
 
 def _purge_vault(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -608,17 +656,17 @@ def _purge_vault(body: Mapping[str, Any]) -> dict[str, Any]:
         raise _RequestError(400, {"error": "session must be a string or null"})
     if isinstance(session, str) and not _valid_session_id(session):
         raise _RequestError(400, {"error": "invalid session id"})
-    vault = build_vault()
-    method = getattr(vault, "purge", None) if vault is not None else None
-    if not callable(method):
-        return {"removed": 0}
-    try:
-        removed = method(session)
-    except Exception as exc:
-        raise _RequestError(500, {"error": "vault unavailable"}) from exc
-    if isinstance(removed, bool) or not isinstance(removed, int):
-        raise _RequestError(500, {"error": "vault unavailable"})
-    return {"removed": removed}
+    with _vault_session() as vault:
+        method = getattr(vault, "purge", None) if vault is not None else None
+        if not callable(method):
+            return {"removed": 0}
+        try:
+            removed = method(session)
+        except Exception as exc:
+            raise _RequestError(500, {"error": "vault unavailable"}) from exc
+        if isinstance(removed, bool) or not isinstance(removed, int):
+            raise _RequestError(500, {"error": "vault unavailable"})
+        return {"removed": removed}
 
 
 def _tools_index() -> _Response:

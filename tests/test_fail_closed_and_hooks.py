@@ -25,7 +25,7 @@ ART9 = (
 )
 CLEAN = "The weather in Lisbon is mild today."
 EGN_QUERY = "мой ЕГН е 8001010008"
-SECRET = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+SECRET = "sk-live-wdXzk5n9XdFxSeEATaNWhWIcFr6Kzz"
 RAW_IBAN = "BG80BNBG96611020345678"
 def _payload_root() -> Path | None:
     """Hermes payload root (env HERMES_PAYLOAD, macOS app bundle, or $HERMES_HOME/hermes-agent)."""
@@ -403,10 +403,12 @@ def test_transform_llm_output_rehydrates_when_enabled(boot) -> None:
 def test_block_receipt_has_secret_rule_and_no_raw_secret(boot, monkeypatch: pytest.MonkeyPatch) -> None:
     ctx, plugin = boot()
     _silence_ner(plugin, monkeypatch)
+    # A separate session: a leaf first seen in a tool call is history for a later
+    # llm_request on the SAME session and would be masked instead of blocked.
     blocked = ctx.hooks["pre_tool_call"](
         tool_name="web_search",
         args={"query": f"paste {SECRET}"},
-        session_id="secret",
+        session_id="secret-hook",
     )
     assert blocked["action"] == "block"
     _rewritten, seen, result = _llm(ctx, text=f"paste {SECRET}", session_id="secret", request_id="secret-1")
@@ -1174,7 +1176,7 @@ def test_tool_block_on_route_local_verdict_logs_block_receipt(boot, tmp_path: Pa
     assert rows[-1]["verdict"] == "block"
 
 
-_SYSTEM_TOKEN = "sk-live-abcdefghijklmnopqrstuvwx123456"
+_SYSTEM_TOKEN = "sk-live-v1oNMoJfHrYRXbBD2T6kFFjgSFiOjC"
 _SYSTEM_BEARER = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y"
 
 
@@ -1419,8 +1421,11 @@ def test_auxiliary_observer_passes_mint_vault_false(boot, monkeypatch: pytest.Mo
     assert all(flag is False for flag in seen)
 
 
-def test_hold_stream_is_off_when_rehydrate_or_gate_is_off(boot) -> None:
+def test_hold_stream_follows_rehydrate_responses(boot) -> None:
     ctx, _plugin = boot({"rehydrate_responses": False})
     assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is False
+    # Live mode switches from off/observe to enforce must not flash raw placeholders.
     ctx, _plugin = boot({"enabled_gate": False})
-    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is False
+    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is True
+    ctx, _plugin = boot({"gate_mode": "observe"})
+    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is True

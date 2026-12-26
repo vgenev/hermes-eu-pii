@@ -20,6 +20,7 @@ import ast
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -59,10 +60,11 @@ __all__ = [
 
 SETTINGS_DEFAULTS: dict[str, Any] = {
     "enabled_gate": True,
+    "gate_mode": "enforce",
     "policy_path": "",
     "fail_mode": "block",
     "model_preset": "bardsai-v1",
-    "ner_timeout_ms": 1500,
+    "ner_timeout_ms": 5000,
     "local_base_url": "",
     "local_model": "",
     "local_timeout_s": 60,
@@ -186,7 +188,7 @@ def _load_user_config() -> dict[str, Any]:
             loaded = None
         if isinstance(loaded, dict):
             return loaded
-    return _read_yaml(_hermes_home() / "config.yaml")
+    return _read_yaml(config_file())
 
 
 def _plugin_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -329,6 +331,13 @@ def _matches_type(kind: str, value: Any) -> bool:
 
 
 def _normalize_settings(merged: dict[str, Any]) -> dict[str, Any]:
+    raw_mode = merged.get("gate_mode")
+    if raw_mode is False:
+        merged["gate_mode"] = "off"
+    elif isinstance(raw_mode, str) and raw_mode.strip().lower() in {"enforce", "observe", "off"}:
+        merged["gate_mode"] = raw_mode.strip().lower()
+    else:
+        merged["gate_mode"] = "enforce"
     allow = merged.get("rehydrate_allowlist_tools")
     if isinstance(allow, tuple):
         merged["rehydrate_allowlist_tools"] = list(allow)
@@ -345,8 +354,13 @@ def _normalize_settings(merged: dict[str, Any]) -> dict[str, Any]:
 
 
 def config_file() -> Path:
-    """``$HERMES_HOME/config.yaml`` (``HERMES_HOME`` defaults to ``~/.hermes``)."""
-    return _hermes_home() / "config.yaml"
+    """Active Hermes profile config.yaml, falling back to ``$HERMES_HOME/config.yaml``."""
+    home = _hermes_home()
+    profile = (os.environ.get("HERMES_PROFILE") or "").strip()
+    if profile and profile.lower() != "default":
+        if "/" not in profile and "\\" not in profile and profile not in {".", ".."}:
+            return home / "profiles" / profile / "config.yaml"
+    return home / "config.yaml"
 
 
 def _parse_encoded(text: str) -> Any:
@@ -364,6 +378,8 @@ def _parse_encoded(text: str) -> Any:
 
 def _coerce_stored(key: str, value: Any) -> Any:
     """Hermes sometimes stores lists as JSON strings. Restore the declared type."""
+    if key == "gate_mode" and value is False:
+        return "off"
     kind = expected_type(key)
     if _matches_type(kind, value) or not isinstance(value, str):
         return value
@@ -424,6 +440,11 @@ def validate_setting(key: Any, value: Any) -> Any:
     kind = expected_type(checked)
     if not _matches_type(kind, value):
         raise SettingsError(f"setting {checked!r} expects {kind}")
+    if checked == "gate_mode":
+        normalized = value.strip().lower()
+        if normalized not in {"enforce", "observe", "off"}:
+            raise SettingsError("setting 'gate_mode' expects 'enforce', 'observe', or 'off'")
+        return normalized
     return value
 
 
@@ -464,15 +485,54 @@ def _serialize_config_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _find_hermes_binary() -> str:
+    found = shutil.which("hermes")
+    if found:
+        return found
+    for candidate in (
+        _hermes_home() / "bin" / "hermes",
+        Path.home() / ".local" / "bin" / "hermes",
+        Path("/opt/homebrew/bin/hermes"),
+        Path("/usr/local/bin/hermes"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise SettingsError("hermes not found on PATH")
+
+
+def _resolve_live_state() -> Any:
+    pkg = sys.modules.get("eu_pii")
+    if pkg is not None:
+        state = getattr(pkg, "_STATE", None)
+        if state is not None:
+            return state
+    init_path = (Path(__file__).resolve().parent / "__init__.py").resolve()
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            if Path(mod_file).resolve() == init_path:
+                state = getattr(mod, "_STATE", None)
+                if state is not None:
+                    return state
+        except OSError:
+            continue
+    return None
+
+
 def write_config_value(key: str, value: Any) -> None:
     """``hermes config set plugins.entries.eu-pii.settings.<key> <value>``.
 
     Lists and dicts are JSON. Tests replace this function; it is the only subprocess.
     """
+    binary = _find_hermes_binary()
     argument = _serialize_config_value(value)
-    command = ["hermes", "config", "set", f"plugins.entries.eu-pii.settings.{key}", argument]
+    command = [binary, "config", "set", f"plugins.entries.eu-pii.settings.{key}", argument]
     try:
-        completed = subprocess.run(command, check=False, capture_output=True, text=True)
+        completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        raise SettingsError("hermes config set timed out") from exc
     except FileNotFoundError as exc:
         raise SettingsError("hermes not found on PATH") from exc
     except OSError as exc:
@@ -492,6 +552,11 @@ def apply_setting(key: Any, value: Any) -> dict[str, Any]:
     current = persisted_settings()
     if current.get(key) != validated:
         raise SettingsError(f"setting {key!r} did not persist")
+    if _RUNTIME_SETTINGS is not None:
+        _RUNTIME_SETTINGS[str(key)] = validated
+    state = _resolve_live_state()
+    if state is not None and isinstance(getattr(state, "settings", None), dict):
+        state.settings[str(key)] = validated
     return current
 
 
@@ -499,10 +564,15 @@ def load_tools_advice() -> Any:
     """The sibling ``tools_advice`` module, or ``None`` when it is not importable yet."""
     import importlib
 
-    try:
-        return importlib.import_module("eu_pii.tools_advice")
-    except ImportError:
-        return None
+    candidates = [f"{__package__}.tools_advice"] if __package__ else []
+    if "eu_pii.tools_advice" not in candidates:
+        candidates.append("eu_pii.tools_advice")
+    for name in candidates:
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    return None
 
 
 def _advice_text(result: Mapping[str, Any], field: str) -> str:
@@ -570,7 +640,7 @@ def _gate(settings: Mapping[str, Any]) -> PrivacyGate:
     """A gate for CLI inspection. Callers must not attach a :class:`ReceiptWriter`."""
     policy = _policy(settings)
     preset = str(settings.get("model_preset") or "bardsai-v1")
-    timeout = int(settings.get("ner_timeout_ms") or 1500)
+    timeout = int(settings.get("ner_timeout_ms") or 5000)
     fail_mode = str(settings.get("fail_mode") or policy.fail_mode)
     if fail_mode not in {"block", "route_local"}:
         fail_mode = "block"
@@ -818,12 +888,12 @@ def _policy_report(settings: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def _persisted_vault() -> bool:
     try:
-        from .ui import build_vault
+        from .ui import _vault_session
 
-        vault = build_vault()
+        with _vault_session() as vault:
+            return bool(getattr(vault, "persisted", False))
     except Exception:
         return False
-    return bool(getattr(vault, "persisted", False))
 
 
 def _receipts_path() -> str:
@@ -940,7 +1010,7 @@ def cmd_fetch_model(args: argparse.Namespace) -> int:
     progress = None if getattr(args, "json", False) else (lambda line: print(line))
     try:
         root = fetch_model(preset, force=bool(args.force), progress=progress)
-        timeout = int(settings.get("ner_timeout_ms") or 1500)
+        timeout = int(settings.get("ner_timeout_ms") or 5000)
         OnnxNerDetector(root, timeout_ms=timeout, preset=preset).detect("Иван живее в София.")
     except ModelVerificationError as exc:
         print(f"eu-pii: fetch-model failed ({exc.reason})", file=sys.stderr)
@@ -1433,46 +1503,58 @@ def _plain_field(value: Any) -> str:
 
 def cmd_vault(args: argparse.Namespace) -> int:
     """``vault list`` prints session counts; ``vault purge`` drops one session or all of them."""
+    from .ui import _live_vault
+
     action = getattr(args, "vault_command", None)
     vault = _open_vault()
-    if action == "list":
-        method = getattr(vault, "list_sessions", None) if vault is not None else None
-        if not callable(method):
-            print("sessions=0")
+    live = _live_vault()
+    try:
+        if action == "list":
+            method = getattr(vault, "list_sessions", None) if vault is not None else None
+            if not callable(method):
+                print("sessions=0")
+                return 0
+            try:
+                rows = method()
+            except Exception:
+                print("eu-pii: vault list failed", file=sys.stderr)
+                return 1
+            if not isinstance(rows, list) or not rows:
+                print("sessions=0")
+                return 0
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                session_id = _plain_field(row.get("session_id"))
+                entries = _plain_field(row.get("entries"))
+                last_used = _plain_field(row.get("last_used_at"))
+                print(f"session_id={session_id} entries={entries} last_used_at={last_used}")
             return 0
-        try:
-            rows = method()
-        except Exception:
-            print("eu-pii: vault list failed", file=sys.stderr)
-            return 1
-        if not isinstance(rows, list) or not rows:
-            print("sessions=0")
+        if action == "purge":
+            method = getattr(vault, "purge", None) if vault is not None else None
+            if not callable(method):
+                print("removed=0")
+                return 0
+            try:
+                removed = method(getattr(args, "session", None))
+            except Exception:
+                print("eu-pii: vault purge failed", file=sys.stderr)
+                return 1
+            if isinstance(removed, bool) or not isinstance(removed, int):
+                print("eu-pii: vault purge failed", file=sys.stderr)
+                return 1
+            print(f"removed={removed}")
             return 0
-        for row in rows:
-            if not isinstance(row, Mapping):
-                continue
-            session_id = _plain_field(row.get("session_id"))
-            entries = _plain_field(row.get("entries"))
-            last_used = _plain_field(row.get("last_used_at"))
-            print(f"session_id={session_id} entries={entries} last_used_at={last_used}")
-        return 0
-    if action == "purge":
-        method = getattr(vault, "purge", None) if vault is not None else None
-        if not callable(method):
-            print("removed=0")
-            return 0
-        try:
-            removed = method(getattr(args, "session", None))
-        except Exception:
-            print("eu-pii: vault purge failed", file=sys.stderr)
-            return 1
-        if isinstance(removed, bool) or not isinstance(removed, int):
-            print("eu-pii: vault purge failed", file=sys.stderr)
-            return 1
-        print(f"removed={removed}")
-        return 0
-    print("eu-pii: vault needs list or purge", file=sys.stderr)
-    return 2
+        print("eu-pii: vault needs list or purge", file=sys.stderr)
+        return 2
+    finally:
+        if vault is not None and vault is not live:
+            close = getattr(vault, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
 
 def _cmd_tools_list() -> int:

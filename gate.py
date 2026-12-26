@@ -1,12 +1,13 @@
 """Policy loading, span merge, fixpoint masking, SessionVault, local router.
 
 Dependency direction: ``__init__.py`` / ``cli.py`` -> ``gate.py`` -> (``tier1.py``,
-``onnx_ner.py``, ``receipts.py``) -> ``types.py``.
+``onnx_ner.py``, ``receipts.py``).
 """
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -82,6 +83,44 @@ class Rule:
     placeholder: str
     rule_id: str
     threshold_group: str = "default"
+
+
+_PLACEHOLDER_SECRET_WORDS = (
+    "example",
+    "not-a-real",
+    "notareal",
+    "not_real",
+    "placeholder",
+    "dummy",
+    "fake",
+    "sample",
+    "canary",
+    "changeme",
+)
+
+
+def looks_like_placeholder_secret(raw: str) -> bool:
+    """True for an obviously fake example token (``sk-liv…-key``, a doc ``Bearer …``).
+
+    ``AUTH_SECRET`` is a shape-only regex and cannot tell a test fixture or a doc snippet
+    from a live credential. A token carrying a placeholder marker, a literal ellipsis, a
+    long sequential alphabet run, or a run of one repeated character is still scrubbed to
+    ``[PREFIX_N]`` (it never leaves in the clear) but does not ``block`` the request. A
+    real-looking key keeps the hard block.
+    """
+    if "..." in raw or "…" in raw:
+        return True
+    lowered = raw.lower()
+    if any(word in lowered for word in _PLACEHOLDER_SECRET_WORDS):
+        return True
+    if re.search(r"abcdefgh", lowered) or re.search(r"(.)\1{5,}", raw):
+        return True
+    parts = raw.split(".")
+    if len(parts) == 3 and len(parts[1]) < 4:
+        return True  # JWT-shaped with an empty/short payload ("…NiJ9.x.y")
+    if "." in raw and raw.islower() and raw.replace(".", "").isalpha():
+        return True  # a hand-typed dummy like "abc.def.ghi"
+    return False
 
 
 def _placeholder_prefix(entity_class: str) -> str:
@@ -354,8 +393,11 @@ class SessionVault:
         return self._conn is not None
 
     def close(self) -> None:
-        """Close the SQLite connection. Later calls on this instance stay in memory."""
+        """Drop in-memory caches and close the SQLite connection without deleting rows."""
         with self._lock:
+            self._sessions.clear()
+            self._loaded.clear()
+            self._touched.clear()
             conn = self._conn
             self._conn = None
             self._fernet = None
@@ -755,6 +797,22 @@ class SessionVault:
             ranked.sort(key=lambda item: (item[0], item[1], item[2]))
             return [(token, raw) for _prefix, _number, token, raw in ranked]
 
+    def forward_items(self, session_id: str) -> list[tuple[str, str, str]]:
+        """Known ``(prefix, raw_value, token)`` triples for ``session_id``, longest raw first."""
+        if not session_id:
+            return []
+        with self._lock:
+            session = self._get_session(session_id, time.monotonic(), create=False)
+            if session is None or not session.forward:
+                return []
+            items = [
+                (prefix, raw, token)
+                for (prefix, raw), token in session.forward.items()
+                if raw
+            ]
+        items.sort(key=lambda item: len(item[1]), reverse=True)
+        return items
+
     def purge(self, session_id: str | None = None) -> int:
         """Delete one session, or every session when ``session_id`` is ``None``.
 
@@ -951,6 +1009,25 @@ def _overlaps_protected(start: int, end: int, ranges: list[tuple[int, int]]) -> 
     return any(start < stop and pos < end for pos, stop in ranges)
 
 
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    """True when ``fn`` can take keyword ``name`` (or ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values())
+
+
+def _call_detect(detector: Any, text: str, deadline: float | None) -> list[DetectedSpan]:
+    """Run ``detector.detect``. Pass ``deadline`` only when that callable accepts it."""
+    detect = detector.detect
+    if deadline is not None and _accepts_keyword(detect, "deadline"):
+        return detect(text, deadline=deadline)
+    return detect(text)
+
+
 @dataclass
 class Decision:
     """Result of evaluating one payload against the gate."""
@@ -990,16 +1067,29 @@ class PrivacyGate:
     def policy(self) -> Policy:
         return self._policy
 
-    def scan(self, text: str) -> list[DetectedSpan]:
+    def scan(self, text: str, *, deadline: float | None = None) -> list[DetectedSpan]:
         """Tier 1 + Tier 2 + protected-span filter + threshold filter + overlap resolution.
 
         Raises the detector's ``ModelVerificationError`` / ``ModelTimeoutError`` /
         ``RuntimeError`` — :meth:`decide` is the fail-closed wrapper around this.
+        ``deadline`` is an absolute ``time.perf_counter`` limit. Past it, the scan
+        raises :class:`ModelTimeoutError` before the detector runs. When the
+        detector accepts ``deadline``, the remaining budget is that limit (still
+        capped by the detector's own ``timeout_ms``).
         """
+        if deadline is not None and time.perf_counter() >= deadline:
+            timeout_ms = getattr(self.detector, "timeout_ms", 0)
+            raise ModelTimeoutError(f"NER scan exceeded timeout_ms={timeout_ms}")
         spans = list(find_spans(text))
         if self.detector is None:
             raise ModelVerificationError("NER detector is not loaded", reason="missing")
-        spans.extend(self.detector.detect(text))
+        if deadline is not None and time.perf_counter() >= deadline:
+            timeout_ms = getattr(self.detector, "timeout_ms", 0)
+            raise ModelTimeoutError(f"NER scan exceeded timeout_ms={timeout_ms}")
+        spans.extend(_call_detect(self.detector, text, deadline))
+        if deadline is not None and time.perf_counter() >= deadline:
+            timeout_ms = getattr(self.detector, "timeout_ms", 0)
+            raise ModelTimeoutError(f"NER scan exceeded timeout_ms={timeout_ms}")
         spans = [span for span in spans if 0 <= span.start < span.end <= len(text)]
         protected = [(match.start(), match.end()) for match in PLACEHOLDER_RE.finditer(text)]
         if protected:
@@ -1064,8 +1154,17 @@ class PrivacyGate:
         started: float,
         mint_vault: bool = True,
     ) -> Decision:
+        actions: list[Action] = []
+        downgraded: list[bool] = []
+        for span in spans:
+            action = self.policy.action_for(span.entity_class)
+            placeholder = action == Action.BLOCK and looks_like_placeholder_secret(
+                text[span.start : span.end]
+            )
+            actions.append(Action.MASK_AND_FORWARD if placeholder else action)
+            downgraded.append(placeholder)
         if spans:
-            verdict_action = max(self.policy.action_for(span.entity_class) for span in spans)
+            verdict_action = max(actions)
         else:
             verdict_action = Action.ALLOW
         if verdict_action == Action.ALLOW:
@@ -1073,8 +1172,8 @@ class PrivacyGate:
         else:
             winners = [
                 span
-                for span in spans
-                if self.policy.action_for(span.entity_class) == verdict_action
+                for span, action in zip(spans, actions)
+                if action == verdict_action
             ]
             winners.sort(
                 key=lambda span: (
@@ -1105,8 +1204,10 @@ class PrivacyGate:
                 staged[(prefix, raw)] = token
             return token
 
-        for span in sorted(spans, key=lambda item: item.start, reverse=True):
-            action = self.policy.action_for(span.entity_class)
+        order = sorted(range(len(spans)), key=lambda index: spans[index].start, reverse=True)
+        for index in order:
+            span = spans[index]
+            action = actions[index]
             if action < Action.MASK_AND_FORWARD:
                 continue
             raw = text[span.start : span.end]
@@ -1115,7 +1216,9 @@ class PrivacyGate:
             # still scrub to a placeholder so the raw span never leaves in the clear,
             # but the token is not a vault key. mint_vault=False builds the same
             # placeholder shape without creating a session or storing the raw value.
-            recoverable = action == Action.MASK_AND_FORWARD
+            # A placeholder-downgraded secret was a block on shape alone; it is
+            # scrubbed like a block would be, never minted back to the raw value.
+            recoverable = action == Action.MASK_AND_FORWARD and not downgraded[index]
             if not mint_vault:
                 token = dry_token(prefix, raw, stable=recoverable)
             elif recoverable:
@@ -1143,6 +1246,7 @@ class PrivacyGate:
         tool_name: str = "",
         model_rev: str = "",
         mint_vault: bool = True,
+        deadline: float | None = None,
     ) -> Decision:
         """Evaluate plain text: verdict lattice, ``rule_id`` tie-break, masked text, vault mint.
 
@@ -1162,6 +1266,9 @@ class PrivacyGate:
         with ``[PREFIX_N]`` tokens, but it does not create a session or store a raw value.
         The default ``True`` keeps today's vault behaviour. Auxiliary observation and
         other dry-runs pass ``False`` so the raw text cannot be rehydrated later.
+        ``deadline``, when set, is an absolute ``time.perf_counter`` budget shared
+        by every leaf of one request. Past it, this call is
+        ``eu_pii.model_timeout.fail_closed`` and does not start another scan.
         """
         del tool_name  # receipt label; the hook layer records it, the decision does not
         started = time.perf_counter()
@@ -1178,8 +1285,15 @@ class PrivacyGate:
                 model_rev=self._model_rev(model_rev),
                 fail_closed=False,
             )
+        if deadline is not None and time.perf_counter() >= deadline:
+            return self._fail_closed(
+                "eu_pii.model_timeout.fail_closed",
+                started=started,
+                session_id=session_id,
+                model_rev=self._model_rev(model_rev),
+            )
         try:
-            spans = self.scan(text)
+            spans = self.scan(text, deadline=deadline)
             return self._from_spans(
                 text,
                 spans,
@@ -1193,6 +1307,8 @@ class PrivacyGate:
             rule_id = _VERIFICATION_RULES.get(reason, "eu_pii.model_missing.fail_closed")
         except ModelTimeoutError:
             rule_id = "eu_pii.model_timeout.fail_closed"
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            raise
         except BaseException:
             rule_id = "eu_pii.model_error.fail_closed"
         return self._fail_closed(
@@ -1200,6 +1316,31 @@ class PrivacyGate:
             started=started,
             session_id=session_id,
             model_rev=self._model_rev(model_rev),
+        )
+
+    def decide_historical(
+        self,
+        text: Any,
+        *,
+        session_id: str = "",
+        model_rev: str = "",
+        mint_vault: bool = True,
+        scrub_token_fn: Any = None,
+        deadline: float | None = None,
+    ) -> Decision:
+        """Full Tier-1 + Tier-2 evaluation for historical text.
+
+        Previously skipped ONNX NER and downgraded block/route_local verdicts; it now
+        delegates directly to :meth:`decide` so uncached historical leaves and
+        compaction-like text cannot bypass ONNX or Art. 9 gating.
+        """
+        del scrub_token_fn
+        return self.decide(
+            text,
+            session_id=session_id,
+            model_rev=model_rev,
+            mint_vault=mint_vault,
+            deadline=deadline,
         )
 
     def mask(self, text: str, session_id: str = "") -> str:

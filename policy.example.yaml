@@ -6,7 +6,7 @@ defaults:
   fail_mode: block                         # block | route_local
   log_allows: false                        # true writes receipts on clean `allow` calls too
   thresholds:
-    default: 0.65
+    default: 0.90                          # non-Art. 9; fixture NER mass above the uncertain band
     art9: 0.50                             # higher recall on GDPR Art. 9 special categories
 
 # Actions: allow | mask_and_forward | route_local | block

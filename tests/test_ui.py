@@ -449,3 +449,17 @@ def test_cli_help_and_new_commands(capsys: pytest.CaptureFixture[str], monkeypat
     assert main(["vault", "purge"]) == 0
     assert stub.purged == [None]
     assert _RAW not in capsys.readouterr().out
+
+
+def test_build_vault_prefers_the_live_gate_vault(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dashboard API runs in the gateway process: show the vault the gate mints into."""
+    import eu_pii
+
+    class _LiveVault:
+        persisted = False
+
+        def list_sessions(self) -> list[dict[str, Any]]:
+            return [{"session_id": "live-s1", "entries": 2, "last_used_at": 1.0}]
+
+    monkeypatch.setattr(eu_pii, "_STATE", types.SimpleNamespace(vault=_LiveVault()), raising=False)
+    assert ui.build_vault().list_sessions() == [{"session_id": "live-s1", "entries": 2, "last_used_at": 1.0}]

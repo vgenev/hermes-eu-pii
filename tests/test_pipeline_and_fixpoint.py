@@ -35,7 +35,7 @@ ART9 = (
     "диагноза инсулинозависим захарен диабет."
 )
 _HEALTH_PHRASE = "инсулинозависим захарен диабет"
-_SECRET = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+_SECRET = "sk-live-wdXzk5n9XdFxSeEATaNWhWIcFr6Kzz"
 
 
 class _Detector:
@@ -333,7 +333,7 @@ def test_policy_digest_thresholds_and_defaults(tmp_path) -> None:
     assert policy.version_string == f"eu-pii-default-0.1.0@sha256:{digest[:8]}"
     assert re.fullmatch(r"eu-pii-default-0\.1\.0@sha256:[0-9a-f]{8}", policy.version_string)
     assert policy.threshold_for("HEALTH_DATA") == 0.50
-    assert policy.threshold_for("PERSON_NAME") == 0.65
+    assert policy.threshold_for("PERSON_NAME") == 0.90
     assert policy.fail_mode == "block"
     assert policy.log_allows is False
     health = policy.rule_for("HEALTH_DATA")
@@ -345,7 +345,7 @@ def test_policy_digest_thresholds_and_defaults(tmp_path) -> None:
     assert unmapped.rule_id == "eu_pii.unmapped_entity.detected"
     assert unmapped.placeholder == "NOT_A_REAL_CLASS"
     assert policy.action_for("NOT_A_REAL_CLASS") == Action.MASK_AND_FORWARD
-    assert policy.threshold_for("NOT_A_REAL_CLASS") == 0.65
+    assert policy.threshold_for("NOT_A_REAL_CLASS") == 0.90
     weird = policy.rule_for("weird class!")
     assert weird.placeholder == "WEIRD_CLASS"
     assert re.fullmatch(r"[A-Z][A-Z0-9_]{1,31}", weird.placeholder)
@@ -437,7 +437,7 @@ def test_fail_mode_route_local_missing_model() -> None:
 
 
 def test_block_placeholder_is_not_rehydrated() -> None:
-    secret = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    secret = "sk-live-wdXzk5n9XdFxSeEATaNWhWIcFr6Kzz"
     text = f"my key is {secret}"
     gate = PrivacyGate(policy=Policy.load(), detector=_Detector([]))
     decision = gate.decide(text, session_id="s2")
@@ -486,7 +486,7 @@ def test_decide_empty_and_non_str() -> None:
     assert empty_bytes.verdict == "allow"
     assert empty_bytes.masked_text == ""
 
-    secret = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    secret = "sk-live-wdXzk5n9XdFxSeEATaNWhWIcFr6Kzz"
     coerced = PrivacyGate(detector=_Detector([])).decide(f"my key is {secret}".encode())
     assert coerced.verdict == "block"
     assert coerced.masked_text == "my key is [SECRET_1]"
@@ -498,7 +498,9 @@ def test_threshold_and_placeholder_immunity() -> None:
     low = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.10, tier=2)])).scan(text)
     assert any(span.entity_class == "BG_EGN" for span in low)
     assert not any(span.entity_class == "PERSON_NAME" for span in low)
-    high = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.65, tier=2)])).scan(text)
+    mid = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.65, tier=2)])).scan(text)
+    assert not any(span.entity_class == "PERSON_NAME" for span in mid)
+    high = PrivacyGate(detector=_Detector([DetectedSpan(11, 15, "PERSON_NAME", 0.90, tier=2)])).scan(text)
     assert any(span.entity_class == "PERSON_NAME" and text[span.start : span.end] == "Ivan" for span in high)
 
     placeholder = "hello [PERSON_1] bob@example.com"
@@ -693,7 +695,7 @@ def test_mint_vault_true_stores_and_rehydrates() -> None:
 
 
 def test_mint_vault_false_block_does_not_open_a_session() -> None:
-    secret = "sk-live-ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+    secret = "sk-live-wdXzk5n9XdFxSeEATaNWhWIcFr6Kzz"
     vault = SessionVault()
     gate = PrivacyGate(
         detector=_Detector([DetectedSpan(0, len(secret), "AUTH_SECRET", 1.0, tier=1)]),

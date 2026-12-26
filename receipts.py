@@ -52,7 +52,7 @@ RECEIPT_FIELDS: tuple[str, ...] = (
 
 _ALLOWED_FIELDS = frozenset(RECEIPT_FIELDS)
 _VERDICTS = frozenset(
-    {"allow", "mask_and_forward", "route_local", "block", "observed_aux_bypass"}
+    {"allow", "mask_and_forward", "route_local", "block", "observed_aux_bypass", "observed"}
 )
 _STRING_FIELDS = (
     "ts",
