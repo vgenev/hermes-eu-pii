@@ -116,10 +116,14 @@ def _propagate(exc: BaseException, *, forwarded: bool = False) -> bool:
     return forwarded or isinstance(exc, _UNCAUGHT)
 
 
+_MODEL_MISSING_HINT = " Run 'hermes eu-pii fetch-model' to download the local ONNX model."
+
+
 def _tool_block_message(tool_name: str, rule_id: str) -> str:
     rule = " ".join(str(rule_id or "eu_pii.model_error.fail_closed").split())
     name = " ".join(str(tool_name or "tool").split()) or "tool"
-    return f"eu-pii blocked tool {name} ({rule})."
+    hint = _MODEL_MISSING_HINT if rule == "eu_pii.model_missing.fail_closed" else ""
+    return f"eu-pii blocked tool {name} ({rule}).{hint}"
 
 
 def _sha256_text(text: str) -> str:
@@ -473,8 +477,14 @@ class _Plugin:
     def _mode(self) -> str:
         if not _as_bool(self._live_setting("enabled_gate", True), True):
             return "off"
-        raw = str(self._live_setting("gate_mode", "enforce") or "enforce").strip().lower()
-        return raw if raw in _GATE_MODES else "enforce"
+        return _normalize_gate_mode(self._live_setting("gate_mode", "enforce"))
+
+    def _sync_fail_mode(self) -> str:
+        raw = str(self._live_setting("fail_mode", "block") or "block").strip().lower()
+        mode = raw if raw in {"block", "route_local"} else "block"
+        if hasattr(self.gate, "fail_mode"):
+            self.gate.fail_mode = mode
+        return mode
 
     def _enabled(self) -> bool:
         return self._mode() != "off"
@@ -483,7 +493,7 @@ class _Plugin:
         return self._mode() == "enforce"
 
     def _allowlist(self) -> list[str]:
-        raw = self.settings.get("rehydrate_allowlist_tools") or []
+        raw = self._live_setting("rehydrate_allowlist_tools", []) or []
         return [str(item) for item in raw] if isinstance(raw, (list, tuple)) else []
 
     def _model_rev(self) -> str:
@@ -534,7 +544,7 @@ class _Plugin:
                 placeholders=placeholders,
             )
         except Exception:
-            logger.warning("eu-pii receipt write failed (%s)", type(tool_name).__name__ if False else tool_name)
+            logger.warning("eu-pii receipt write failed (%s)", tool_name)
 
     def _receipt_observed(
         self,
@@ -604,7 +614,7 @@ class _Plugin:
         )
 
     def _scan_system_prompt(self) -> bool:
-        return bool(self.settings.get("scan_system_prompt", False))
+        return _as_bool(self._live_setting("scan_system_prompt", False), False)
 
     def _warm_detector(self) -> None:
         """Load the model before the request budget starts.
@@ -630,7 +640,7 @@ class _Plugin:
         start its own window, so a chat summed many almost-budget scans.
         """
         fallback = int(cli.SETTINGS_DEFAULTS.get("ner_timeout_ms", 5000))
-        raw = self.settings.get("ner_timeout_ms", fallback)
+        raw = self._live_setting("ner_timeout_ms", fallback)
         try:
             timeout_ms = int(raw)
         except (TypeError, ValueError):
@@ -732,36 +742,8 @@ class _Plugin:
     def _has_local_route(self, primary_base_url: str = "") -> bool:
         if is_local_endpoint(primary_base_url or ""):
             return True
-        configured = str(self.settings.get("local_base_url") or "").strip()
+        configured = str(self._live_setting("local_base_url", "") or "").strip()
         return bool(configured) and is_local_endpoint(configured)
-
-    def _scrub_token_for_history(self, session_id: str, prefix: str, raw: str) -> str:
-        def _taken(token: str) -> bool:
-            return self.vault.rehydrate(session_id, token) != token
-
-        return self.leaf_cache.stable_token(session_id, prefix, raw, taken=_taken)
-
-    def _call_decide_historical(
-        self,
-        text: str,
-        *,
-        session_id: str,
-        mint_vault: bool,
-    ) -> Decision:
-        decide_hist = getattr(self.gate, "decide_historical", None)
-        if callable(decide_hist):
-            return decide_hist(
-                text,
-                session_id=session_id,
-                mint_vault=mint_vault,
-                scrub_token_fn=lambda prefix, raw: self._scrub_token_for_history(session_id, prefix, raw),
-            )
-        # Fallback for custom/mocked gates without decide_historical.
-        decision = self._call_decide(text, session_id=session_id, mint_vault=mint_vault, deadline=None)
-        if decision.verdict in {"block", "route_local"} and not decision.fail_closed:
-            masked = decision.masked_text if isinstance(decision.masked_text, str) else _REDACTED
-            return replace(decision, verdict="mask_and_forward", masked_text=masked)
-        return decision
 
     def _call_decide(
         self,
@@ -802,18 +784,8 @@ class _Plugin:
                     masked = cached.masked_text if isinstance(cached.masked_text, str) else _REDACTED
                     return replace(cached, verdict="mask_and_forward", masked_text=masked)
                 return cached
-            if historical:
-                hist_key = "hist:" + key
-                hist_cached = self.leaf_cache.get(session_id, hist_key)
-                if hist_cached is not None:
-                    return hist_cached
-        if historical:
-            decision = self._call_decide_historical(text, session_id=session_id, mint_vault=mint_vault)
-            if mint_vault:
-                self.leaf_cache.put(session_id, "hist:" + key, decision)
-            return decision
-        # Past the request budget, do not start another leaf. The in-flight scan is
-        # the detector's job; this stops the next one from running a second budget.
+        # Uncached leaves (including historical turns) always undergo full Tier-1 + Tier-2
+        # verification and fail closed if the detector is missing, corrupt, or times out.
         if deadline is not None and time.perf_counter() >= deadline:
             return self._timeout_decision(session_id)
         decision = self._call_decide(
@@ -942,10 +914,6 @@ class _Plugin:
                     masked = cached.masked_text if isinstance(cached.masked_text, str) else _REDACTED
                     cached = replace(cached, verdict="mask_and_forward", masked_text=masked)
                 return _Leaf(path, text, scanned, cached)
-            if historical:
-                hist_cached = self.leaf_cache.get(session_id, "hist:" + cache_key)
-                if hist_cached is not None:
-                    return _Leaf(path, text, scanned, hist_cached)
         prepared, decisions = self._decode_nested_json(
             parsed,
             session_id=session_id,
@@ -980,8 +948,7 @@ class _Plugin:
         else:
             combined.masked_text = text
         if mint_vault:
-            store_key = ("hist:" + cache_key) if historical else cache_key
-            self.leaf_cache.put(session_id, store_key, combined)
+            self.leaf_cache.put(session_id, cache_key, combined)
         return _Leaf(path, text, scanned, combined)
 
     def _leaves(
@@ -1007,11 +974,9 @@ class _Plugin:
         # Walking oldest-first otherwise evicts the still-cached tail when a
         # changed leaf in the middle misses and the cap is already full.
         if mint_vault:
-            for path, _text, scanned, is_hist in prepared:
+            for path, _text, scanned, _is_hist in prepared:
                 digest = _sha256_text(scanned)
                 self.leaf_cache.protect(session_id, digest)
-                if is_hist:
-                    self.leaf_cache.protect(session_id, "hist:" + digest)
                 leaf_key = path[-1] if path else None
                 if (
                     isinstance(leaf_key, str)
@@ -1019,11 +984,9 @@ class _Plugin:
                     and _json_unicode_container(scanned) is not None
                 ):
                     self.leaf_cache.protect(session_id, "json:" + digest)
-                    if is_hist:
-                        self.leaf_cache.protect(session_id, "hist:json:" + digest)
         leaves: list[_Leaf] = []
         for path, text, scanned, is_hist in prepared:
-            if not is_hist and deadline is not None and time.perf_counter() >= deadline:
+            if deadline is not None and time.perf_counter() >= deadline:
                 leaves.append(_Leaf(path, text, scanned, self._timeout_decision(session_id)))
                 break
             json_leaf = self._leaf_from_json_unicode(
@@ -1039,7 +1002,7 @@ class _Plugin:
             )
             if json_leaf is not None:
                 leaves.append(json_leaf)
-                if not is_hist and json_leaf.decision.fail_closed and json_leaf.decision.rule_id == "eu_pii.model_timeout.fail_closed":
+                if json_leaf.decision.fail_closed:
                     break
                 continue
             decision = self._cached_decide(
@@ -1052,7 +1015,7 @@ class _Plugin:
                 local_available=local_available,
             )
             leaves.append(_Leaf(path, text, scanned, decision))
-            if not is_hist and decision.fail_closed and decision.rule_id == "eu_pii.model_timeout.fail_closed":
+            if decision.fail_closed:
                 break
         return leaves
 
@@ -1068,6 +1031,7 @@ class _Plugin:
         mint_vault: bool = True,
         primary_base_url: str = "",
     ) -> tuple[list[_Leaf], Decision]:
+        self._sync_fail_mode()
         self._warm_detector()
         try:
             leaves = self._leaves(
@@ -1099,6 +1063,7 @@ class _Plugin:
             mode = self._mode()
             if mode == "off":
                 return None
+            self._sync_fail_mode()
             payload = args if isinstance(args, dict) else {}
             placeholders = _placeholder_count(payload)
             if mode == "observe":
@@ -1280,10 +1245,10 @@ class _Plugin:
         session_id: str,
     ) -> Any:
         rule = "eu_pii.route_local_unavailable.fail_closed"
-        base = str(self.settings.get("local_base_url") or "").strip()
-        model = str(self.settings.get("local_model") or "")
+        base = str(self._live_setting("local_base_url", "") or "").strip()
+        model = str(self._live_setting("local_model", "") or "")
         try:
-            timeout = float(self.settings.get("local_timeout_s") or 60)
+            timeout = float(self._live_setting("local_timeout_s", 60) or 60)
         except (TypeError, ValueError):
             timeout = 60.0
         source = decision.original_request if isinstance(decision.original_request, dict) else original_request
@@ -1404,7 +1369,7 @@ class _Plugin:
     ) -> str | None:
         """Re-hydrate ``[CLASS_N]`` in the final reply when ``rehydrate_responses`` is on."""
         try:
-            if not self._enforcing() or not self.settings.get("rehydrate_responses", True):
+            if not self._enforcing() or not _as_bool(self._live_setting("rehydrate_responses", True), True):
                 return None
             if not isinstance(response_text, str):
                 return None
@@ -1432,6 +1397,7 @@ class _Plugin:
         try:
             if not self._enabled():
                 return None
+            self._sync_fail_mode()
             if is_local_endpoint(base_url or ""):
                 return None
             session = str(session_id or "")
@@ -1518,7 +1484,9 @@ class _Plugin:
 
     def on_unload(self) -> None:
         try:
-            self.vault.clear()
+            close = getattr(self.vault, "close", None)
+            if callable(close):
+                close()
             self.decisions.clear()
             self.leaf_cache.clear()
         except BaseException as exc:
@@ -1531,9 +1499,9 @@ class _Plugin:
         ctx.register_hook("pre_tool_call", self.on_pre_tool_call)
         ctx.register_middleware("llm_request", self.on_llm_request)
         ctx.register_middleware("llm_execution", self.on_llm_execution)
-        # Holding the stream is only useful while replies are rehydrated in enforce mode.
-        # A disabled or observe-only gate, or rehydrate_responses=false, leaves streaming alone.
-        hold_stream = bool(self._enforcing() and self.settings.get("rehydrate_responses", True))
+        # Hold streaming whenever rehydration is configured so switching live from
+        # observe/off to enforce does not flash raw placeholders before rehydration.
+        hold_stream = bool(self.settings.get("rehydrate_responses", True))
         ctx.register_hook("transform_llm_output", self.on_transform_llm_output, hold_stream=hold_stream)
         ctx.register_hook("pre_auxiliary_call", self.on_pre_auxiliary_call)
         ctx.register_hook("on_session_end", self.on_session_end)
@@ -1547,6 +1515,15 @@ class _Plugin:
             description="Local EU PII and secret egress gate",
         )
         ctx.on_unload(self.on_unload)
+
+
+def _normalize_gate_mode(value: Any) -> str:
+    if value is False:
+        return "off"
+    if value is None:
+        return "enforce"
+    raw = str(value).strip().lower()
+    return raw if raw in _GATE_MODES else "enforce"
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -1607,9 +1584,7 @@ def _settings_from_ctx(ctx: Any) -> dict[str, Any]:
     keep = _as_int(cfg("receipts_keep", defaults.get("receipts_keep", 12)), int(defaults.get("receipts_keep", 12)))
     if keep < 0:
         keep = 0
-    raw_gate_mode = str(cfg("gate_mode", defaults.get("gate_mode", "enforce")) or "enforce").strip().lower()
-    if raw_gate_mode not in _GATE_MODES:
-        raw_gate_mode = "enforce"
+    raw_gate_mode = _normalize_gate_mode(cfg("gate_mode", defaults.get("gate_mode", "enforce")))
     return {
         "enabled_gate": _as_bool(cfg("enabled_gate", defaults["enabled_gate"]), True),
         "gate_mode": raw_gate_mode,

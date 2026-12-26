@@ -264,7 +264,7 @@ def _write_manifest(root: Path, pinned: PinnedModel) -> None:
 
 def _download(url: str, dest: Path) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": "eu-pii/0.1 (fetch-model)"})
-    with urllib.request.urlopen(request) as response, dest.open("wb") as handle:
+    with urllib.request.urlopen(request, timeout=30) as response, dest.open("wb") as handle:
         while True:
             chunk = response.read(_CHUNK)
             if not chunk:
@@ -600,7 +600,7 @@ class OnnxNerDetector:
         self,
         model_dir: Path | str,
         *,
-        timeout_ms: int = 1500,
+        timeout_ms: int = 5000,
         max_tokens: int = 512,
         stride: int = 128,
         batch_size: int = 1,

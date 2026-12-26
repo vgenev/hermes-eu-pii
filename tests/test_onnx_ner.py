@@ -297,12 +297,12 @@ def test_csv_health_confidence_stays_above_art9_threshold(detector: OnnxNerDetec
 
 
 def test_first_long_detect_after_warm_meets_default_timeout(model_dir: Path, has_model: bool) -> None:
-    """``warm()`` compiles the 512-token shape, so the first long scan stays inside 1500 ms."""
+    """``warm()`` compiles the 512-token shape, so the first long scan stays inside 5000 ms."""
     _need_model(has_model)
     from tokenizers import Tokenizer
 
     detector = OnnxNerDetector(model_dir)
-    assert detector.timeout_ms == 1500
+    assert detector.timeout_ms == 5000
     detector.warm()
     tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
     tokenizer.no_truncation()

@@ -12,10 +12,10 @@ cd "$ROOT"
 
 if [ -n "${EU_PII_PYTHON:-}" ] && [ -x "${EU_PII_PYTHON}" ]; then
   PY=$EU_PII_PYTHON
-elif [ -x "${HOME}/hermes-eu-pii/.venv/bin/python" ]; then
-  PY=${HOME}/hermes-eu-pii/.venv/bin/python
 elif [ -x "${ROOT}/.venv/bin/python" ]; then
   PY=${ROOT}/.venv/bin/python
+elif [ -x "${HOME}/hermes-eu-pii/.venv/bin/python" ]; then
+  PY=${HOME}/hermes-eu-pii/.venv/bin/python
 else
   PY=$(command -v python3 || true)
 fi

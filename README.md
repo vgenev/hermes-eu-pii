@@ -119,7 +119,14 @@ The strictest hit wins:
 
 ## Install
 
-Copy or symlink this directory to `<HERMES_HOME>/plugins/eu-pii`, then:
+Install from the official Hermes plugin catalog (once published):
+
+```bash
+hermes plugins install eu-pii
+hermes eu-pii fetch-model
+```
+
+Or copy or symlink this directory to `<HERMES_HOME>/plugins/eu-pii`, then:
 
 ```bash
 hermes plugins enable eu-pii
@@ -133,10 +140,12 @@ Settings live at `plugins.entries.eu-pii.settings` in `config.yaml`. The manifes
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled_gate` | `true` | Master switch once the plugin is enabled. |
+| `gate_mode` | `enforce` | Operating mode when `enabled_gate` is true: `enforce` (mask/route/block), `observe` (log receipts only, never modify or block), or `off`. |
+| `scan_system_prompt` | `false` | Also scan `system`/`developer` messages and top-level `system`/`instructions`. Off by default so a static prompt is not re-scanned on every turn. |
 | `policy_path` | empty | Custom policy YAML. Empty uses the bundled `policy.example.yaml`. |
 | `fail_mode` | `block` | Fallback when the model is missing, corrupt, slow, or errors: `block` or `route_local`. |
 | `model_preset` | `bardsai-v1` | `bardsai-v1` or `bardsai-v3`. |
-| `ner_timeout_ms` | `1500` | Wall-clock budget for one ONNX scan. |
+| `ner_timeout_ms` | `5000` | Wall-clock budget for one request's ONNX scan (`llm_request` / `pre_tool_call`). |
 | `local_base_url` | empty | OpenAI-compatible `/v1` base URL used for `route_local`. |
 | `local_model` | empty | Model id sent with that request. |
 | `local_timeout_s` | `60` | HTTP timeout for `route_local`. |
@@ -279,7 +288,7 @@ env -u PYTHONPATH python tests/bench_latency.py
 bash scripts/gates.sh
 ```
 
-Unset `PYTHONPATH` when a Hermes process has exported another interpreter's site-packages. This checkout was run with `~/hermes-eu-pii/.venv/bin/python`. Set `EU_PII_PYTHON` if `scripts/gates.sh` should use a different interpreter. Set `SKIP_HERMES=1` to skip the `hermes plugins` steps when the CLI is absent; the script also skips them when `hermes` is not on `PATH`.
+Unset `PYTHONPATH` when a Hermes process has exported another interpreter's site-packages. Run with this checkout's `.venv/bin/python` (or set `EU_PII_PYTHON` if `scripts/gates.sh` should use a different interpreter). Set `SKIP_HERMES=1` to skip the `hermes plugins` steps when the CLI is absent; the script also skips them when `hermes` is not on `PATH`.
 
 `EU_PII_MODEL_DIR` overrides the model directory (default `<HERMES_HOME>/plugin-data/eu-pii/models/ce15d8ff8bf2` for `bardsai-v1`).
 

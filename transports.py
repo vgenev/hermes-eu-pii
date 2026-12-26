@@ -41,10 +41,6 @@ _DEEP_KEYS = frozenset({"arguments", "input", "json"})
 _SYSTEM_ROLES = frozenset({"system", "developer"})
 _SYSTEM_ROOT_KEYS = frozenset({"system", "instructions"})
 _MESSAGE_LIST_KEYS = frozenset({"messages", "input"})
-_COMPACTION_PREFIXES = (
-    "[CONTEXT COMPACTION",
-    "[PRIOR CONTEXT — for reference only",
-)
 _ANTHROPIC_STOP = {
     "stop": "end_turn",
     "length": "max_tokens",
@@ -61,9 +57,13 @@ _BEDROCK_STOP = {
 }
 
 
+_MODEL_MISSING_HINT = " Run 'hermes eu-pii fetch-model' to download the local ONNX model."
+
+
 def _refusal_text(rule_id: str) -> str:
     rule = " ".join(str(rule_id or "eu_pii.model_error.fail_closed").split())
-    return f"eu-pii blocked this request ({rule})."
+    hint = _MODEL_MISSING_HINT if rule == "eu_pii.model_missing.fail_closed" else ""
+    return f"eu-pii blocked this request ({rule}).{hint}"
 
 
 @dataclass
@@ -345,24 +345,9 @@ def _llm_text_leaves(
     return []
 
 
-def _is_compaction_item(item: Any) -> bool:
-    """True for Hermes synthetic context-compaction summary user blocks."""
-    if not isinstance(item, Mapping):
-        return False
-    try:
-        if item.get("role") != "user":
-            return False
-        text = _flatten_text(item.get("content")).lstrip()
-    except (TypeError, ValueError, AttributeError):
-        return False
-    return text.startswith(_COMPACTION_PREFIXES)
-
-
 def _is_prior_turn_marker(item: Any) -> bool:
     if not isinstance(item, Mapping):
         return False
-    if _is_compaction_item(item):
-        return True
     try:
         role = item.get("role")
         kind = item.get("type")
@@ -379,10 +364,11 @@ def _llm_leaf_entries(
 ) -> list[tuple[tuple[Any, ...], str, bool]]:
     """Return ``(path, text, is_historical)`` for outbound LLM payload leaves.
 
-    Leaves from turns prior to the latest non-compaction ``user`` turn (when at least
-    one assistant/tool/compaction turn precedes it), plus synthetic compaction summary
-    blocks themselves, are tagged ``is_historical=True``. Current-turn user messages,
-    assistant tool-call args, and tool results stay ``is_historical=False``.
+    Leaves from turns strictly prior to the latest ``user`` turn (when at least one
+    assistant/tool turn precedes it) are tagged ``is_historical=True``. User-role
+    text prefixes are never trusted to classify messages as historical.
+    Current-turn user messages, assistant tool-call args, and tool results stay
+    ``is_historical=False``.
     """
     entries: list[tuple[tuple[Any, ...], str, bool]] = []
     for key in keys:
@@ -393,29 +379,18 @@ def _llm_leaf_entries(
             items = list(value)
             last_user_idx: int | None = None
             for idx, item in enumerate(items):
-                if isinstance(item, Mapping) and item.get("role") == "user" and not _is_compaction_item(item):
+                if isinstance(item, Mapping) and item.get("role") == "user":
                     last_user_idx = idx
             if last_user_idx is not None:
                 has_prior = any(_is_prior_turn_marker(items[j]) for j in range(last_user_idx))
                 active_start = last_user_idx if has_prior else 0
-            elif any(_is_compaction_item(item) for item in items):
-                last_asst = max(
-                    (
-                        idx
-                        for idx, item in enumerate(items)
-                        if isinstance(item, Mapping)
-                        and (item.get("role") == "assistant" or item.get("type") == "function_call")
-                    ),
-                    default=len(items),
-                )
-                active_start = last_asst
             else:
                 active_start = 0
             for idx, item in enumerate(items):
                 child = (key, idx)
                 if not scan_system_prompt and _skip_system_prompt(item, child):
                     continue
-                is_hist = _is_compaction_item(item) or (idx < active_start)
+                is_hist = idx < active_start
                 for leaf_path, leaf_text in _llm_text_leaves(
                     item, child, scan_system_prompt=scan_system_prompt
                 ):

@@ -73,10 +73,10 @@ Vendor secret shapes (`sk-`, `sk-ant-`, `sk-live-`, GitHub, AWS, Slack, PEM, Bea
 hermes eu-pii test --text 'export OPENAI_API_KEY=sk-live-EXAMPLE-not-a-real-key'
 ```
 
-Example output (this checkout was not re-run for this line; the live printer also appends `latency_ms`, and an `AUTH_SECRET` row with start, length, and tier):
+Obvious doc-placeholder tokens (`EXAMPLE`, `not-a-real`, `canary`, `placeholder`, `dummy`/`fake`/`sample`, `...`, sequential runs, or six repeated chars) are scrubbed to `[SECRET_N]` and forwarded instead of bricking a turn (`verdict=mask_and_forward`, never in the clear, never rehydrated). A real-looking key keeps the hard block (`verdict=block`, `rule_id=eu_pii.secret_key.detected`):
 
 ```text
-[text] verdict=block rule_id=eu_pii.secret_key.detected
+[text] verdict=mask_and_forward rule_id=eu_pii.secret_key.detected
 ```
 
 On a real tool call the model does not receive the secret and does not receive a masked copy. `pre_tool_call` returns a block, and the message the model sees is:
@@ -100,7 +100,7 @@ hermes eu-pii receipts --verify
 Example output (illustrative; the HMAC and id are not from a run):
 
 ```json
-{"ts":"2026-12-20T12:00:00.000Z","receipt_id":"rcpt_example","rule_id":"eu_pii.art9_health.detected","verdict":"route_local","entity_classes":{"BG_EGN":1,"HEALTH_DATA":1,"PERSON_NAME":1},"payload_sha256":"<hmac hex>","model_rev":"bardsai/eu-pii-anonimization-multilang@ce15d8ff8bf2","policy_version":"eu-pii-default-0.1.0","profile":"default","tool_name":"llm:chat_completions","latency_ms":0,"placeholders":0}
+{"ts":"2026-12-20T12:00:00.000Z","receipt_id":"rcpt_example","rule_id":"eu_pii.art9_health.detected","verdict":"route_local","entity_classes":{"BG_EGN":1,"HEALTH_DATA":1,"PERSON_NAME":1},"payload_sha256":"<hmac hex>","model_rev":"bardsai/eu-pii-anonimization-multilang@ce15d8ff8bf2","policy_version":"eu-pii-default-0.1.0","profile":"default","tool_name":"llm:chat_completions","latency_ms":0,"placeholders":0,"prev_hash":"","record_hash":"<sha256 hex>"}
 ```
 
 | Field | Meaning |
@@ -117,6 +117,8 @@ Example output (illustrative; the HMAC and id are not from a run):
 | `tool_name` | `llm:<api_mode>` or `tool:<tool name>`. |
 | `latency_ms` | Scan time for this decision. |
 | `placeholders` | Integer, default 0. How many `[CLASS_N]` tokens that tool call carried. `0` on a chat receipt. The tool advisor shows this number as `observed`. |
+| `prev_hash` | `record_hash` of the previous record (empty string on the first record). |
+| `record_hash` | Unkeyed SHA-256 of `prev_hash` + newline + canonical JSON of all other fields. |
 
 `entity_classes` counts classes. `placeholders` counts tokens in the tool call the model emitted, before allowlisted rehydration. A `write_file` call whose arguments contain `[PERSON_1]` and `[EGN_1]` records `placeholders` 2 and `tool_name` `tool:write_file`.
 
@@ -163,7 +165,7 @@ hermes eu-pii vault purge
 Example output of `vault list` (values stay masked; this CLI does not print raw values):
 
 ```text
-session=sess_example placeholders=2 [PERSON_1] [EGN_1]
+session_id=sess_example entries=2 last_used_at=2026-12-20T12:00:00Z
 ```
 
 If `vault.db` or `vault.key` cannot be opened, decrypted, or written, the process keeps the in-memory map and the gate still masks. The key file is not replaced over an existing database to force a decrypt. A later restart resolves only the rows that load.

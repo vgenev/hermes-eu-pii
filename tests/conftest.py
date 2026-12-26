@@ -5,7 +5,7 @@ The repo root IS the Hermes plugin package (Hermes loads ``__init__.py`` with
 ``sys.modules`` as ``eu_pii`` so modules import each other with relative imports, exactly
 like they do inside Hermes:
 
-    from eu_pii import tier1, gate, receipts, onnx_ner, cli, types
+    from eu_pii import tier1, gate, receipts, onnx_ner, cli
 """
 
 from __future__ import annotations

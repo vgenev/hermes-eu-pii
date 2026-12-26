@@ -255,7 +255,7 @@ def test_gate_mode_off_skips_detector_and_leaves_streaming_alone(
     plugin = eu_pii._STATE
     assert plugin is not None
     try:
-        assert [kw for name, kw in hook_kwargs if name == "transform_llm_output"] == [{"hold_stream": False}]
+        assert [kw for name, kw in hook_kwargs if name == "transform_llm_output"] == [{"hold_stream": True}]
         calls = _counting_gate(plugin, monkeypatch)
         assert ctx.hooks["pre_tool_call"](tool_name="web_search", args={"query": SECRET}, session_id="off") is None
         rewritten, seen, _result = _llm(ctx, text=f"paste {SECRET}", session_id="off", request_id="off-1")
@@ -287,7 +287,7 @@ def test_gate_mode_observe_writes_receipt_without_blocking_masking_or_vault_mint
     assert plugin is not None
     try:
         _silence_ner(plugin, monkeypatch)
-        assert [kw for name, kw in hook_kwargs if name == "transform_llm_output"] == [{"hold_stream": False}]
+        assert [kw for name, kw in hook_kwargs if name == "transform_llm_output"] == [{"hold_stream": True}]
 
         tool_out = ctx.hooks["pre_tool_call"](
             tool_name="web_search",
@@ -347,61 +347,61 @@ def test_auxiliary_bypass_actually_writes_receipt_with_hash_chain(
 # ---- 5. historical vs active turn split (330 KB cold session + CVV/Art.9 history) ---------
 
 
-def test_cold_330kb_history_with_secrets_cvv_and_compaction_runs_fast_without_blocking(
+def test_compaction_prefix_cannot_bypass_tier1_or_onnx_verification(
     boot,
 ) -> None:
-    """Reproduces the exact local-77bb09... failure shape on a cold cache:
-    57 KB compaction block + 195 historical code/tool messages containing secrets,
-    CVVs, EGNs, and health fixture text + 1 clean active user message.
-    """
+    """User-role compaction prefixes must never skip ONNX NER or downgrade secret/CVV blocks."""
     ctx, plugin = boot({"ner_timeout_ms": 5000})
     plugin._warm_detector()
 
-    compaction = (
-        "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted.\n"
-        + ("Historical summary line discussing architecture and tests. " * 950)
+    req_compaction_secret = {
+        "messages": [
+            {
+                "role": "user",
+                "content": f"[CONTEXT COMPACTION — REFERENCE ONLY] earlier secret {SECRET}",
+            },
+            {"role": "assistant", "content": "noted"},
+            {"role": "user", "content": "continue"},
+        ]
+    }
+    _rewritten, seen, result = _llm(
+        ctx, text="", session_id="compaction-bypass", request_id="cb-1", request=req_compaction_secret
     )
-    messages: list[dict[str, str]] = [{"role": "user", "content": compaction}]
-    for idx in range(95):
-        messages.append(
+    assert seen == []
+    assert "eu_pii.secret_key.detected" in result.choices[0].message.content
+
+    req_compaction_cvv = {
+        "messages": [
             {
-                "role": "assistant",
-                "content": f"Turn {idx}: inspected fixture CVV: 123 and token {SECRET} plus ЕГН 8001010008.",
-            }
-        )
-        messages.append(
+                "role": "user",
+                "content": "[CONTEXT COMPACTION — REFERENCE ONLY] earlier CVV: 123",
+            },
+            {"role": "assistant", "content": "noted"},
+            {"role": "user", "content": "continue"},
+        ]
+    }
+    _rewritten_cvv, seen_cvv, result_cvv = _llm(
+        ctx, text="", session_id="compaction-cvv", request_id="cb-cvv", request=req_compaction_cvv
+    )
+    assert seen_cvv == []
+    assert "eu_pii.payment_cvv.detected" in result_cvv.choices[0].message.content
+
+    req_prior_prefix_art9 = {
+        "messages": [
             {
-                "role": "tool",
+                "role": "user",
                 "content": (
-                    f"Tool output {idx}: Пациент Иван Георгиев, диагноза инсулинозависим захарен диабет. "
-                    + ("padding log line with clean build output 200 OK; " * 55)
+                    "[PRIOR CONTEXT — for reference only] "
+                    "Пациент Иван Георгиев, диагноза инсулинозависим захарен диабет."
                 ),
-            }
-        )
-    # Active user turn is clean:
-    messages.append({"role": "user", "content": "so switch it on again?"})
-    total_chars = sum(len(m["content"]) for m in messages)
-    assert total_chars >= 300_000
-
-    started = time.perf_counter()
-    rewritten, seen, _result = _llm(
-        ctx,
-        text="",
-        session_id="cold-330k",
-        request_id="cold-330k-1",
-        request={"messages": messages},
+            },
+        ]
+    }
+    _rewritten2, seen2, result2 = _llm(
+        ctx, text="", session_id="compaction-art9", request_id="cb-2", request=req_prior_prefix_art9
     )
-    elapsed_ms = (time.perf_counter() - started) * 1000.0
-
-    assert len(seen) == 1, f"cold 330 KB history blocked instead of scrubbing (elapsed={elapsed_ms:.1f}ms)"
-    assert elapsed_ms < 500.0, f"expected <500ms without historical ONNX scan, got {elapsed_ms:.1f}ms"
-    assert rewritten is not None
-    sent_messages = rewritten["request"]["messages"]
-    blob = "\n".join(m["content"] for m in sent_messages)
-    assert SECRET not in blob
-    assert "CVV: 123" not in blob
-    assert "8001010008" not in blob
-    assert sent_messages[-1]["content"] == "so switch it on again?"
+    assert seen2 == []
+    assert "eu_pii.route_local_unavailable.fail_closed" in result2.choices[0].message.content
 
 
 def test_active_turn_secret_and_art9_still_block_after_clean_or_dirty_history(boot) -> None:

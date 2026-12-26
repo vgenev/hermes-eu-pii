@@ -1421,8 +1421,11 @@ def test_auxiliary_observer_passes_mint_vault_false(boot, monkeypatch: pytest.Mo
     assert all(flag is False for flag in seen)
 
 
-def test_hold_stream_is_off_when_rehydrate_or_gate_is_off(boot) -> None:
+def test_hold_stream_follows_rehydrate_responses(boot) -> None:
     ctx, _plugin = boot({"rehydrate_responses": False})
     assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is False
+    # Live mode switches from off/observe to enforce must not flash raw placeholders.
     ctx, _plugin = boot({"enabled_gate": False})
-    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is False
+    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is True
+    ctx, _plugin = boot({"gate_mode": "observe"})
+    assert ctx.hook_kwargs["transform_llm_output"]["hold_stream"] is True

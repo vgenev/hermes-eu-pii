@@ -242,15 +242,15 @@ def test_rotation_replaces_archive_and_starts_a_fresh_file(tmp_path: Path) -> No
     shifted = tmp_path / "receipts.jsonl.2"
     assert shifted.is_file()
     assert shifted.read_text(encoding="utf-8") == first_archive
-    assert stat.S_IMODE(shifted.stat().st_mode) == 0o600
-    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
-    assert stat.S_IMODE(writer.path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(shifted.stat().st_mode) == 0o600
+        assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+        assert stat.S_IMODE(writer.path.stat().st_mode) == 0o600
     assert [row["receipt_id"] for row in writer.read()] == [ids[-1]]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_posix_file_modes(tmp_path: Path) -> None:
-    if os.name != "posix":
-        pytest.skip("POSIX permission bits")
     data = tmp_path / "data"
     data.mkdir()
     data.chmod(0o755)
@@ -346,7 +346,8 @@ def test_default_data_dir_prefers_plugin_storage(tmp_path: Path, monkeypatch: py
     writer = ReceiptWriter()
     assert calls == ["eu-pii"]
     assert writer.path == (target / "receipts.jsonl").resolve()
-    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    if os.name == "posix":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o700
 
 
 def test_nonfinite_or_negative_latency_is_rejected(tmp_path: Path) -> None:
@@ -393,7 +394,8 @@ def test_empty_hmac_key_is_replaced_atomically(tmp_path: Path) -> None:
     record = _write(writer, payload=payload)
     key = key_path.read_bytes()
     assert len(key) == 32
-    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
     assert record["payload_sha256"] == hmac.new(key, payload, hashlib.sha256).hexdigest()
     again = _write(writer, payload=payload)
     assert again["payload_sha256"] == record["payload_sha256"]
@@ -432,7 +434,8 @@ def test_default_data_dir_falls_back_to_hermes_home(tmp_path: Path, monkeypatch:
     writer = ReceiptWriter()
     expected = (tmp_path / "hermes" / "plugin-data" / "eu-pii" / "receipts.jsonl").resolve()
     assert writer.path == expected
-    assert stat.S_IMODE(expected.parent.stat().st_mode) == 0o700
+    if os.name == "posix":
+        assert stat.S_IMODE(expected.parent.stat().st_mode) == 0o700
 
 
 def test_observed_aux_bypass_is_a_valid_verdict(tmp_path: Path) -> None:

@@ -22,6 +22,19 @@ else:
         pkg_name = "eu_pii"
         pkg = sys.modules.get(pkg_name)
         if pkg is None:
+            init_path = (root / "__init__.py").resolve()
+            for mod in list(sys.modules.values()):
+                mod_file = getattr(mod, "__file__", None)
+                if not mod_file:
+                    continue
+                try:
+                    if Path(mod_file).resolve() == init_path:
+                        pkg = mod
+                        pkg_name = mod.__name__
+                        break
+                except OSError:
+                    continue
+        if pkg is None:
             spec = importlib.util.spec_from_file_location(
                 pkg_name,
                 root / "__init__.py",
@@ -49,9 +62,7 @@ else:
     panel = _load_panel()
 
     def _json(status: int, payload: dict[str, Any]) -> Any:
-        if status == 200:
-            return payload
-        return JSONResponse(status_code=status, content=payload)
+        return JSONResponse(status_code=status, content=payload, headers={"Cache-Control": "no-store"})
 
     def _limit(raw: Any) -> int:
         if raw is None or raw == "":
@@ -71,9 +82,13 @@ else:
 
     def _call(fn: Any) -> Any:
         try:
-            return fn()
+            result = fn()
         except panel.PanelError as exc:
             return _json(exc.status, dict(exc.payload))
+        if isinstance(result, JSONResponse):
+            result.headers["Cache-Control"] = "no-store"
+            return result
+        return _json(200, result)
 
     @router.get("/status")
     def get_status() -> Any:
@@ -106,8 +121,11 @@ else:
 
     @router.post("/tools/allow")
     def post_tools_allow(body: dict[str, Any] = Body()) -> Any:
-        status, payload = panel.tools_allow(body.get("tool"), body.get("add"), body.get("confirm", False))
-        return _json(status, payload)
+        def run() -> Any:
+            status, payload = panel.tools_allow(body.get("tool"), body.get("add"), body.get("confirm", False))
+            return _json(status, payload)
+
+        return _call(run)
 
     @router.get("/settings")
     def get_settings() -> Any:
@@ -117,5 +135,9 @@ else:
     def post_settings(body: dict[str, Any] = Body()) -> Any:
         if "key" not in body or "value" not in body:
             return _json(400, {"error": "key and value are required"})
-        status, payload = panel.set_setting(body.get("key"), body.get("value"))
-        return _json(status, payload)
+
+        def run() -> Any:
+            status, payload = panel.set_setting(body.get("key"), body.get("value"))
+            return _json(status, payload)
+
+        return _call(run)
