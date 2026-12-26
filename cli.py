@@ -564,10 +564,15 @@ def load_tools_advice() -> Any:
     """The sibling ``tools_advice`` module, or ``None`` when it is not importable yet."""
     import importlib
 
-    try:
-        return importlib.import_module("eu_pii.tools_advice")
-    except ImportError:
-        return None
+    candidates = [f"{__package__}.tools_advice"] if __package__ else []
+    if "eu_pii.tools_advice" not in candidates:
+        candidates.append("eu_pii.tools_advice")
+    for name in candidates:
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    return None
 
 
 def _advice_text(result: Mapping[str, Any], field: str) -> str:
