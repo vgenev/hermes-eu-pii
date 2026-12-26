@@ -1,6 +1,6 @@
 name: eu-pii
 version: "0.1.0"
-description: "Local zero-egress EU PII and secret privacy gate (INT8 ONNX + deterministic checksums, fail-closed policy, privacy-safe JSONL receipts)."
+description: "Beta (v0.1): Local zero-egress EU PII and secret privacy gate (INT8 ONNX + deterministic checksums, fail-closed policy, privacy-safe JSONL receipts)."
 author: "eu-pii contributors"
 license: "Apache-2.0"
 kind: standalone

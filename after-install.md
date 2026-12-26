@@ -1,6 +1,6 @@
-## EU PII Gate — One Setup Step Left
+## EU PII Gate (Beta v0.1) — One Setup Step Left
 
-`eu-pii` runs in **`enforce`** mode by default (fail-closed) and does **not** download model weights silently on import or install.
+This is an early **v0.1 beta** release. `eu-pii` runs in **`enforce`** mode by default (fail-closed) and does **not** download model weights silently on import or install.
 
 ### 1. Download the local ONNX model (~295 MB, SHA-256 verified)
 

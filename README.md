@@ -1,5 +1,7 @@
 # eu-pii
 
+> **Status: Beta (v0.1)** — Early public release. Tested locally on macOS Apple Silicon; start in `observe` mode if you want to check false positives on your own data before relying on `enforce`, and report issues on GitHub.
+
 Local EU PII and secret egress gate for [Hermes Agent](https://github.com/NousResearch/hermes-agent) `>=0.22.0`.
 ![EU PII gate for Hermes Agent](docs/cover.png)
 
