@@ -939,7 +939,24 @@ function statusItems(data) {
 }
 
 function ModelSetupBanner({ data }) {
+  const [downloading, setDownloading] = useState(false)
+  const [error, setError] = useState('')
   if (!data || data.model_ok !== false) return null
+  const startDownload = async () => {
+    setError('')
+    setDownloading(true)
+    try {
+      await api('/fetch-model', { method: 'POST', timeoutMs: 300000 })
+      queryClient.invalidateQueries({ queryKey: ['eu-pii', 'status'] })
+      if (host && typeof host.notify === 'function') {
+        host.notify({ title: 'EU PII model downloaded and verified' })
+      }
+    } catch (err) {
+      setError(failText(err))
+    } finally {
+      setDownloading(false)
+    }
+  }
   return jsxs('div', {
     style: {
       border: '1px solid var(--ui-red)',
@@ -948,13 +965,27 @@ function ModelSetupBanner({ data }) {
       padding: '0.5rem 0.65rem',
       fontSize: '12px',
       display: 'grid',
-      gap: '0.2rem'
+      gap: '0.35rem'
     },
     children: [
       jsx('strong', { style: { color: 'var(--ui-red)' }, children: 'ONNX model not installed' }),
       jsx('span', {
-        children: 'Requests fail closed until the local model is downloaded. Run: hermes eu-pii fetch-model'
-      })
+        children: 'Requests fail closed until the local model (~295 MB) is downloaded.'
+      }),
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' },
+        children: [
+          jsx(Button, {
+            type: 'button',
+            variant: 'secondary',
+            disabled: downloading,
+            onClick: startDownload,
+            children: downloading ? 'Downloading…' : 'Download Model'
+          }),
+          jsx('span', { style: HINT, children: 'or: hermes eu-pii fetch-model' })
+        ]
+      }),
+      error ? jsx('span', { style: { color: 'var(--ui-red)', fontSize: '11px' }, children: error }) : null
     ]
   })
 }
@@ -1181,12 +1212,24 @@ function EuPiiStatusBarChip({ ctx }) {
     queryFn: () => api('/settings'),
     refetchInterval: pollInterval(8000)
   })
+  const statusQuery = useQuery({
+    queryKey: ['eu-pii', 'status'],
+    queryFn: () => api('/status'),
+    refetchInterval: pollInterval(8000)
+  })
   const unmounted = settingsQuery.isError && !settingsQuery.data
+  const modelMissing = !unmounted && statusQuery.data && statusQuery.data.model_ok === false
   const mode = unmounted ? 'off' : effectiveGateMode(settingsQuery.data)
   const label = unmounted
     ? 'EU PII: Unmounted'
-    : 'EU PII: ' + mode.charAt(0).toUpperCase() + mode.slice(1)
-  const dotColor = unmounted ? 'var(--ui-text-secondary)' : (TONE[mode] || 'var(--ui-text-secondary)')
+    : modelMissing
+      ? 'EU PII: No model'
+      : 'EU PII: ' + mode.charAt(0).toUpperCase() + mode.slice(1)
+  const dotColor = unmounted
+    ? 'var(--ui-text-secondary)'
+    : modelMissing
+      ? 'var(--ui-red)'
+      : (TONE[mode] || 'var(--ui-text-secondary)')
 
   return jsxs(Popover, {
     children: [
@@ -1206,7 +1249,7 @@ function EuPiiStatusBarChip({ ctx }) {
             fontSize: '11px',
             cursor: 'pointer'
           },
-          title: 'EU PII privacy gate',
+          title: modelMissing ? 'EU PII ONNX model not installed — click to download' : 'EU PII privacy gate',
           children: [
             jsx(Codicon, { name: 'shield' }),
             jsx('span', { children: label })
@@ -1218,6 +1261,7 @@ function EuPiiStatusBarChip({ ctx }) {
         style: { width: '19rem', padding: '0.75rem', display: 'grid', gap: '0.6rem' },
         children: [
           jsx('div', { style: { fontWeight: 600, fontSize: '12px' }, children: 'EU PII Egress Gate' }),
+          jsx(ModelSetupBanner, { data: statusQuery.data }),
           jsx(ModeSwitchBar, { compact: false }),
           jsxs('div', {
             style: { display: 'flex', gap: '0.4rem', flexWrap: 'wrap' },

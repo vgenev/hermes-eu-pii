@@ -8,15 +8,18 @@ and it does not log vault values or receipt lines.
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any
 
 from . import cli, ui
+from .onnx_ner import ModelVerificationError, fetch_model as _onnx_fetch_model
 from .receipts import ReceiptSchemaError, ReceiptWriter
 
 __all__ = [
     "DEFAULT_RECEIPT_LIMIT",
     "MAX_RECEIPTS",
     "PanelError",
+    "fetch_model",
     "get_settings",
     "receipts",
     "set_setting",
@@ -27,6 +30,8 @@ __all__ = [
     "vault_purge",
     "vault_sessions",
 ]
+
+_FETCH_LOCK = threading.Lock()
 
 DEFAULT_RECEIPT_LIMIT = 200
 MAX_RECEIPTS = 100_000
@@ -165,3 +170,20 @@ def set_setting(key: Any, value: Any) -> tuple[int, dict[str, Any]]:
     except cli.SettingsError as exc:
         return 400, {"error": str(exc)}
     return 200, get_settings()
+
+
+def fetch_model() -> tuple[int, dict[str, Any]]:
+    """Download and SHA-256 verify the configured model preset (single-flight)."""
+    if not _FETCH_LOCK.acquire(blocking=False):
+        return 409, {"error": "model download already in progress"}
+    try:
+        settings = cli.persisted_settings()
+        preset = str(settings.get("model_preset") or "bardsai-v1")
+        root = _onnx_fetch_model(preset)
+        return 200, {"ok": True, "model_preset": preset, "model_dir": str(root)}
+    except ModelVerificationError as exc:
+        return 500, {"error": f"model verification failed ({exc.reason})"}
+    except Exception as exc:
+        return 500, {"error": f"model download failed ({type(exc).__name__})"}
+    finally:
+        _FETCH_LOCK.release()
