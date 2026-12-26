@@ -141,3 +141,11 @@ else:
             return _json(status, payload)
 
         return _call(run)
+
+    @router.post("/fetch-model")
+    def post_fetch_model() -> Any:
+        def run() -> Any:
+            status, payload = panel.fetch_model()
+            return _json(status, payload)
+
+        return _call(run)
